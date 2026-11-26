@@ -1,0 +1,218 @@
+# my-s3-diy 面包板双目机器人
+
+ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通知，
+两块 1.28" GC9A01 圆屏拼成一双眼睛，INMP441 麦克风 + MAX98357A 功放做语音。
+
+> 眼睛的皮肤、状态动效、眨眼参数和 7 套参考纹理的详细说明：
+> [EYE_SYSTEM.md](EYE_SYSTEM.md)。
+
+## 硬件
+
+| 部件 | 型号 | 接口 |
+| :--- | :--- | :--- |
+| 主控 | ESP32-S3-DevKitC-1 N16R8 | — |
+| 状态屏 | 0.91" SSD1306 128×32 | I2C |
+| 双眼 | 2× GC9A01 240×240 | SPI（共总线，双 CS） |
+| 麦克风 | INMP441 | I2S（单工） |
+| 功放 | MAX98357A | I2S（单工） |
+| 按键 | 3× 轻触开关 + BOOT | GPIO |
+| 舵机 | 预留（第四步） | PWM |
+
+## 引脚
+
+| GPIO | 用途 | 备注 |
+| :--- | :--- | :--- |
+| 0 | BOOT 按键 | 板载；启动时按下进配网，运行中按下切对话 |
+| 48 | 板载 WS2812 | 状态灯 |
+| 41 / 42 | OLED SDA / SCL | 400 kHz，沿用官方 bread-compact-wifi 接线 |
+| 11 | 双屏 MOSI | SPI2 |
+| 12 | 双屏 SCLK | SPI2 |
+| 13 | 双屏 DC | 共用 |
+| 10 | 双屏 RST | 共用，代码手动复位一次 |
+| 14 / 21 | 左眼 CS / 右眼 CS | 共用总线靠 CS 区分 |
+| 17 | 空闲 | 7 针圆屏没有 BLK，背光在模块内部常亮 |
+| 4 / 5 / 6 | 麦克风 WS / SCK / SD | 双麦时两只 SD 并联到 6 |
+| 15 / 16 / 7 | 功放 BCLK / LRCK / DIN | 与麦克风独立时钟 |
+| 47 | CHAT 按键 | 按住说话 |
+| 40 / 39 | 音量 + / − | 短按 ±10，长按到 100 / 0 |
+| 18 | 舵机 PWM | 第四步启用 |
+
+> 板载占用已核对：19/20 是 USB，26–37 是 Flash/PSRAM，43/44 是日志串口，
+> 0/45/46 是 strapping。上表没有和它们冲突。
+> 41/42 与 40/39 同时占用了排针 JTAG；本项目用 UART 烧录/日志，不受影响。
+
+### 右侧排针双眼接法（当前，推荐）
+
+`config.h` 现在让 4 根共用 SPI 线沿开发板右侧排针和 C 板右边缘走，
+两根 CS 从左排针走，不再从眼睛上方跨过去：`EYE_USE_RIGHT_HEADER = 1`、
+`EYE_RIGHT_ENABLED = 1`。
+只有两个 CS 改用左侧 GPIO13 / GPIO14，其余 SPI 线仍从右侧走。
+
+| 圆屏引脚 | 接到 | 说明 |
+| :--- | :--- | :--- |
+| VCC | C 板上排红轨 3.3V | 两只屏都接，**不能接 5V** |
+| GND | C 板上排蓝轨 GND | 两只屏都接 |
+| SCL / CLK | GPIO21 | 两只屏共用 |
+| SDA / MOSI | GPIO47 | 两只屏共用 |
+| RES / RST | GPIO40 | 两只屏共用 |
+| DC | GPIO38 | 两只屏共用 |
+| CS（左眼） | GPIO13（左排针） | 左眼独占 |
+| CS（右眼） | GPIO14（左排针） | 右眼独占 |
+| （无 BLK） | 不接 | 7 针模块背光内部常亮 |
+
+右侧排针上可用的是 `GPIO1 / GPIO2 / GPIO21 / GPIO38 / GPIO39 / GPIO40 / GPIO47`。
+不要用 `19/20`（USB）、`35/36/37`（8MB PSRAM）、`43/44`（串口日志）、
+`45/46`（strapping）、`0`（BOOT）和 `48`（板载 RGB）；`41/42` 已经被 OLED 占用。
+两个 CS 现在改走左排针 GPIO13 / GPIO14，右排针的 GPIO39 / GPIO1 不再用于眼睛。
+如果以后要改回左侧布局，把 `EYE_USE_RIGHT_HEADER` 设为 `0`，引脚会恢复为
+`SCLK=12 / MOSI=11 / DC=13 / RST=10 / 左CS=14 / 右CS=21`。
+
+### C 板 3.3V / GND 供电（先只接眼睛时）
+
+你现在已经有跑通的 A 板，最省事的是从 A 板的电源轨引到 830 孔 C 板：
+
+| 从 | 到 | 线色建议 |
+| :--- | :--- | :--- |
+| A 板上排红轨（3.3V） | C 板上排红轨任意孔 | 红 |
+| A 板上排蓝轨（GND） | C 板上排蓝轨任意孔 | 黑 / 蓝 |
+
+如果两端都是面包板孔（A 板电源轨 → C 板电源轨），用两头都是针的
+**公对公跳线**。如果直接从 ESP32 的裸排针引到面包板孔，才用**母对公**：
+母头套排针，公头插面包板。A 板红轨已经是同一路 3.3V，从 A 板引通常更好走线。
+
+两条 C 板电源轨的分工：
+
+- C 板上排红轨只给两只圆屏的 `VCC`，**绝不能接 5V**
+- C 板上排蓝轨给两只圆屏的 `GND`
+- C 板下排橙轨是舵机专用 `5V`，现在还没接舵机，先保持空着
+- 以后接舵机时，再把 C 板上蓝轨和下蓝轨用一根 GND 线桥接；正极红轨和橙轨永远不要相连
+
+如果 830 板的上排电源轨中间有断点，左右两段要分别补一根 3.3V，
+或者用短跳线把同一颜色的两段连起来；连接前先确认它们确实是同一电压。
+
+## 编译
+
+需要 ESP-IDF `release/v6.1`（最低 v6.0.1，5.x 不支持）。
+
+```bash
+source ~/esp/esp-idf/export.sh
+
+# 中文固件（推荐）
+python3 scripts/build.py my-s3-diy --name my-s3-diy --language zh-CN
+
+# 英文固件
+python3 scripts/build.py my-s3-diy --name my-s3-diy
+```
+
+第一次编译要联网下载组件。国内网络建议先设镜像：
+
+```bash
+export IDF_COMPONENT_STORAGE_URL="https://components-file.espressif.cn"
+```
+
+## 烧录
+
+```bash
+idf.py -p /dev/ttyUSB0 flash monitor
+```
+
+`/dev/ttyUSB0` 是板子右侧 FTDI 串口；如果你的系统里不是这个编号，用
+`ls /dev/ttyUSB* /dev/ttyACM*` 查看。也可以直接刷合并镜像：
+
+```bash
+esptool --chip esp32s3 -p /dev/ttyUSB0 -b 460800 write-flash 0x0 build/merged-binary.bin
+```
+
+## 显示分工
+
+- **OLED（128×32）**：状态文字、系统消息、通知。默认**不显示** user/assistant
+  对话字幕，避免逐字刷新和眼睛抢 CPU；需要调试时把 `config.h` 里的
+  `OLED_SHOW_SUBTITLES` 改成 `1`。
+- **双圆屏（2×240×240）**：只画眼睛。走 `DualEyeDisplay`，独立渲染任务，
+  一帧算一次、同时推给两块屏。当前 60ms 周期（约 16 fps），眼睛任务在 CPU1。
+- 眼睛帧缓冲放在 PSRAM，并开启 `psram_dma_direct`：SPI DMA 直接读 PSRAM，
+  不再为每一帧申请约 115 KB 的内部 DMA 临时缓冲（音频初始化后内部 RAM 不够，
+  否则会出现 `Failed to allocate priv TX buffer`，画面停在最后一帧）。
+- 两者由 `CompositeDisplay` 合成一个 `Display` 交给应用层，核心代码不知道有两块屏。
+
+### 眼睛状态动效
+
+| 设备状态 | 眼睛表现 |
+| :--- | :--- |
+| 待机 | 缓慢漂移、偶尔眨眼 |
+| 聆听 | 瞳孔放大、明显左右扫视、眨眼变慢 |
+| 思考 | 识别到用户说话后自动触发；视线左上、小圆环缓慢移动、瞳孔略缩 |
+| 说话 | 明显上下点头、眨眼加快 |
+| 服务端 emotion | 临时覆盖基础姿态（happy/sad/thinking 等） |
+
+> 固件没有独立的“思考中”设备状态，所以 `SetChatMessage("user", ...)`
+> （服务端识别出用户这句话）时先切到思考动效，直到 TTS 开始进入说话动效。
+> 串口日志出现 `EyeCompositor: Eye mode -> listening/thinking/speaking`
+> 就说明状态切换已经生效。
+
+## 单眼调试（可选）
+
+当前正式固件已经启用双眼。若需要单独排查某一块屏，可临时把
+`EYE_RIGHT_ENABLED` 改成 `0`，只初始化左眼（当前布局 CS=GPIO13）。
+单眼阶段只接下面 7 根线，右眼的 CS 先不接。圆屏排针按实物从左到右是
+`RST / CS / DC / SDA / SCL / GND / VCC`（`SDA` 是 SPI 数据，`SCL` 是 SPI 时钟）：
+
+| 圆屏引脚 | 接到 |
+| :--- | :--- |
+| VCC | 3.3V 红轨 |
+| GND | GND 蓝轨 |
+| SCL / CLK | GPIO21 |
+| SDA / MOSI | GPIO47 |
+| RES / RST | GPIO40 |
+| DC | GPIO38 |
+| CS | GPIO13（左眼） |
+| （无 BLK） | 7 针模块背光内部常亮 |
+
+左眼点亮、颜色和方向确认无误后，再把第二块屏接上：VCC/GND/SCL/SDA/RES/DC
+全部并联，只有 CS 接 GPIO14，然后把 `EYE_RIGHT_ENABLED` 改成 `1` 重新编译。
+
+## 换皮肤
+
+内置 3 套程序化配色（不占 Flash 素材）：
+
+| 名字 | 效果 |
+| :--- | :--- |
+| `default` | 白眼球 + 深蓝虹膜 |
+| `dark` | 黑眼球 + 红虹膜（机器人风） |
+| `cute` | 白眼球 + 粉虹膜 |
+
+**不用重新烧录就能换**：设备连上后在 MCP 里调用
+
+```
+self.eye.set_style  {"style": "dark"}
+```
+
+选择会存进 NVS，下次开机保持。也可以通过小智的 MCP 工具面板点。
+
+想改**默认**皮肤（新板第一次开机用哪套）：改 `config.h` 里的
+`EYE_DEFAULT_STYLE` 再编译；已经存过 NVS 的板子不受影响，用 MCP 工具切回来即可。
+
+想加**新皮肤**：在 `eye_style.cc` 里照抄一个 `EyeStyle` 结构体（9 个 RGB565 颜色），
+加进 `kStyles[]` 数组，编译即可。渲染逻辑不用动。
+
+## 表情
+
+`eye_compositor.cc` 里有一张 21 项的表情表（来自 RoPet），每项是
+`{名字, 视线 x, 视线 y, 是否眨眼, 虹膜缩放}`，坐标 0–1023、512 为正中。
+应用层调用 `SetEmotion("happy")` 就会切过去，平滑过渡 + 随机眨眼是自动的。
+
+## 已知限制
+
+- 单屏一帧约 23 ms，双屏约 46 ms；当前单眼按 60 ms 周期运行（约 16 fps）。
+  主要瓶颈是逐像素渲染 + SPI 传输，不是 OLED 字幕。
+- 眼睛渲染任务跑在 Core 1、优先级 1，和 LVGL 分时；音频和主程序在 Core 0。
+- 双麦方位角（DOA）和舵机是第四步的内容，本步只预留了
+  `DualEyeDisplay::SetGazeAngle(float)` 和 `SERVO_PWM_PIN`。
+
+## 调试
+
+- 屏幕全黑：先量 VCC 是否为 3.3V、GND 是否共地，再看 RST 是否在开机时被拉低过一次，
+  最后确认 DC / CS / SCL / SDA 没有接反。
+- 颜色反了：`my_s3_diy_board.cc` 里 `esp_lcd_panel_invert_color(panel, true)` 改成 `false`。
+- 左右眼装反：把两块屏的 CS 线对调，或交换 `CreateEyePanel` 的两个调用顺序。
+- 眼睛上下颠倒：`esp_lcd_panel_mirror(panel, false, true)`。

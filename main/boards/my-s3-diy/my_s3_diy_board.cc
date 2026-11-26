@@ -1,0 +1,284 @@
+#include "wifi_board.h"
+
+#include "application.h"
+#include "assets/lang_config.h"
+#include "button.h"
+#include "codecs/no_audio_codec.h"
+#include "composite_display.h"
+#include "config.h"
+#include "dual_eye_display.h"
+#include "led/single_led.h"
+#include "mcp_server.h"
+#include "settings.h"
+
+#include <display/oled_display.h>
+
+#include <driver/gpio.h>
+#include <driver/i2c_master.h>
+#include <driver/ledc.h>
+#include <driver/spi_common.h>
+#include <esp_lcd_gc9a01.h>
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_lcd_panel_vendor.h>
+#include <esp_log.h>
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <memory>
+
+#define TAG "MyS3Diy"
+
+class MyS3DiyBoard : public WifiBoard {
+private:
+    i2c_master_bus_handle_t oled_i2c_bus_ = nullptr;
+    Button boot_button_;
+    Button chat_button_;
+    Button volume_up_button_;
+    Button volume_down_button_;
+    CompositeDisplay* display_ = nullptr;
+
+    // ---------------------------------------------------------------- OLED
+
+    void InitializeOledI2c() {
+        i2c_master_bus_config_t bus_config = {};
+        bus_config.i2c_port = I2C_NUM_0;
+        bus_config.sda_io_num = DISPLAY_SDA_PIN;
+        bus_config.scl_io_num = DISPLAY_SCL_PIN;
+        bus_config.clk_source = I2C_CLK_SRC_DEFAULT;
+        bus_config.glitch_ignore_cnt = 7;
+        bus_config.flags.enable_internal_pullup = 1;
+        ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, &oled_i2c_bus_));
+    }
+
+    std::unique_ptr<OledDisplay> CreateOledDisplay() {
+        esp_lcd_panel_io_handle_t panel_io = nullptr;
+        esp_lcd_panel_handle_t panel = nullptr;
+
+        esp_lcd_panel_io_i2c_config_t io_config = {};
+        io_config.dev_addr = 0x3C;
+        io_config.scl_speed_hz = 400 * 1000;
+        io_config.control_phase_bytes = 1;
+        io_config.dc_bit_offset = 6;
+        io_config.lcd_cmd_bits = 8;
+        io_config.lcd_param_bits = 8;
+        io_config.flags.dc_low_on_data = 0;
+        io_config.flags.disable_control_phase = 0;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(oled_i2c_bus_, &io_config, &panel_io));
+
+        esp_lcd_panel_dev_config_t panel_config = {};
+        panel_config.reset_gpio_num = GPIO_NUM_NC;
+        panel_config.bits_per_pixel = 1;
+
+        esp_lcd_panel_ssd1306_config_t ssd1306_config = {
+            .height = (uint8_t)DISPLAY_HEIGHT,
+        };
+        panel_config.vendor_config = &ssd1306_config;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_ssd1306(panel_io, &panel_config, &panel));
+
+        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
+        if (esp_lcd_panel_init(panel) != ESP_OK) {
+            ESP_LOGE(TAG, "OLED init failed");
+            return nullptr;
+        }
+        esp_lcd_panel_invert_color(panel, false);
+        esp_lcd_panel_disp_on_off(panel, true);
+
+        return std::make_unique<OledDisplay>(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+    }
+
+    // ------------------------------------------------------------ dual eyes
+
+    void InitializeEyeSpiBus() {
+        spi_bus_config_t buscfg = {};
+        buscfg.mosi_io_num = EYE_SPI_MOSI_PIN;
+        buscfg.miso_io_num = GPIO_NUM_NC;
+        buscfg.sclk_io_num = EYE_SPI_SCLK_PIN;
+        buscfg.quadwp_io_num = GPIO_NUM_NC;
+        buscfg.quadhd_io_num = GPIO_NUM_NC;
+        // A whole frame is pushed in one call, so allow the full transfer size.
+        buscfg.max_transfer_sz = EYE_LCD_WIDTH * EYE_LCD_HEIGHT * sizeof(uint16_t);
+        ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
+    }
+
+    esp_lcd_panel_handle_t CreateEyePanel(gpio_num_t cs) {
+        esp_lcd_panel_io_handle_t panel_io = nullptr;
+        esp_lcd_panel_handle_t panel = nullptr;
+
+        esp_lcd_panel_io_spi_config_t io_config = {};
+        io_config.cs_gpio_num = cs;
+        io_config.dc_gpio_num = EYE_SPI_DC_PIN;
+        io_config.spi_mode = 0;
+        io_config.pclk_hz = EYE_SPI_CLOCK_HZ;
+        io_config.trans_queue_depth = 10;
+        io_config.lcd_cmd_bits = 8;
+        io_config.lcd_param_bits = 8;
+        // The eye framebuffers live in PSRAM. Without this flag the SPI driver
+        // allocates a ~115 KB internal-DMA bounce buffer for every frame, which
+        // fails once Wi-Fi/AFE have claimed the internal RAM. Let the DMA read
+        // the PSRAM buffer directly instead.
+        io_config.flags.psram_dma_direct = 1;
+        ESP_ERROR_CHECK(
+            esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST, &io_config, &panel_io));
+
+        esp_lcd_panel_dev_config_t panel_config = {};
+        // RST is shared between the two panels and driven manually below, so the
+        // driver must not touch it (a second esp_lcd_panel_reset would knock the
+        // already initialised panel back into an unusable state).
+        panel_config.reset_gpio_num = GPIO_NUM_NC;
+        panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR;
+        panel_config.bits_per_pixel = 16;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_gc9a01(panel_io, &panel_config, &panel));
+        return panel;
+    }
+
+    std::unique_ptr<DualEyeDisplay> CreateEyeDisplay() {
+        esp_lcd_panel_handle_t left = CreateEyePanel(EYE_LEFT_CS_PIN);
+#if EYE_RIGHT_ENABLED
+        esp_lcd_panel_handle_t right = CreateEyePanel(EYE_RIGHT_CS_PIN);
+#else
+        esp_lcd_panel_handle_t right = nullptr;
+        ESP_LOGI(TAG, "Single-eye bring-up: right panel disabled");
+#endif
+        ESP_LOGI(TAG,
+                 "Eye mode: %s (left CS=%d, right CS=%d, SCLK=%d, MOSI=%d, DC=%d, RST=%d)",
+                 right != nullptr ? "dual" : "single", (int)EYE_LEFT_CS_PIN,
+                 right != nullptr ? (int)EYE_RIGHT_CS_PIN : -1, (int)EYE_SPI_SCLK_PIN,
+                 (int)EYE_SPI_MOSI_PIN, (int)EYE_SPI_DC_PIN, (int)EYE_SPI_RST_PIN);
+
+        // Both panels share the reset line: pulse it once, then initialise both.
+        gpio_config_t rst_cfg = {};
+        rst_cfg.pin_bit_mask = 1ULL << EYE_SPI_RST_PIN;
+        rst_cfg.mode = GPIO_MODE_OUTPUT;
+        gpio_config(&rst_cfg);
+        gpio_set_level(EYE_SPI_RST_PIN, 0);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        gpio_set_level(EYE_SPI_RST_PIN, 1);
+        vTaskDelay(pdMS_TO_TICKS(120));
+
+        for (auto panel : {left, right}) {
+            if (panel == nullptr) {
+                continue;
+            }
+            ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+            esp_lcd_panel_invert_color(panel, true);
+            esp_lcd_panel_swap_xy(panel, false);
+            esp_lcd_panel_mirror(panel, false, false);
+            ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
+        }
+
+        return std::make_unique<DualEyeDisplay>(left, right, EYE_LCD_WIDTH, EYE_LCD_HEIGHT);
+    }
+
+    // ------------------------------------------------------------ eye skins
+
+    void InitializeEyeStyle() {
+        Settings settings("eye");
+        std::string style = settings.GetString("style", EYE_DEFAULT_STYLE);
+        if (!display_->eyes()->SetStyle(style.c_str())) {
+            ESP_LOGW(TAG, "Unknown eye style '%s', falling back to %s", style.c_str(),
+                     EYE_DEFAULT_STYLE);
+            display_->eyes()->SetStyle(EYE_DEFAULT_STYLE);
+        }
+    }
+
+    void RegisterEyeTools() {
+        auto& mcp_server = McpServer::GetInstance();
+        mcp_server.AddTool(
+            "self.eye.set_style",
+            "切换双眼皮肤，立即生效并保存。内置皮肤：default（蓝瞳）、dark（红瞳）、cute（粉瞳）",
+            PropertyList({Property("style", kPropertyTypeString, std::string(EYE_DEFAULT_STYLE))}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                auto style = properties["style"].value<std::string>();
+                if (!display_->eyes()->SetStyle(style.c_str())) {
+                    return std::string("unknown style: " + style);
+                }
+                Settings settings("eye", true);
+                settings.SetString("style", style);
+                return true;
+            });
+    }
+
+    void InitializeButtons() {
+        boot_button_.OnClick([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                EnterWifiConfigMode();
+                return;
+            }
+            app.ToggleChatState();
+        });
+
+        chat_button_.OnPressDown([this]() { Application::GetInstance().StartListening(); });
+        chat_button_.OnPressUp([this]() { Application::GetInstance().StopListening(); });
+
+        volume_up_button_.OnClick([this]() {
+            auto codec = GetAudioCodec();
+            auto volume = codec->output_volume() + 10;
+            if (volume > 100) {
+                volume = 100;
+            }
+            codec->SetOutputVolume(volume);
+            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+        });
+        volume_up_button_.OnLongPress([this]() {
+            GetAudioCodec()->SetOutputVolume(100);
+            GetDisplay()->ShowNotification(Lang::Strings::MAX_VOLUME);
+        });
+
+        volume_down_button_.OnClick([this]() {
+            auto codec = GetAudioCodec();
+            auto volume = codec->output_volume() - 10;
+            if (volume < 0) {
+                volume = 0;
+            }
+            codec->SetOutputVolume(volume);
+            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+        });
+        volume_down_button_.OnLongPress([this]() {
+            GetAudioCodec()->SetOutputVolume(0);
+            GetDisplay()->ShowNotification(Lang::Strings::MUTED);
+        });
+    }
+
+public:
+    MyS3DiyBoard()
+        : boot_button_(BOOT_BUTTON_GPIO),
+          chat_button_(CHAT_BUTTON_GPIO),
+          volume_up_button_(VOLUME_UP_BUTTON_GPIO),
+          volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
+        InitializeOledI2c();
+        auto oled = CreateOledDisplay();
+
+        InitializeEyeSpiBus();
+        auto eyes = CreateEyeDisplay();
+
+        display_ = new CompositeDisplay(std::move(oled), std::move(eyes), OLED_SHOW_SUBTITLES);
+
+        InitializeEyeStyle();
+        RegisterEyeTools();
+        InitializeButtons();
+        ESP_LOGI(TAG, "my-s3-diy board ready");
+    }
+
+    virtual Led* GetLed() override {
+        static SingleLed led(BUILTIN_LED_GPIO);
+        return &led;
+    }
+
+    virtual AudioCodec* GetAudioCodec() override {
+        // Simplex: separate I2S controllers for microphone and speaker, which
+        // matches the bread-compact-wifi pinout this board follows.
+        static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+                                               AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK,
+                                               AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK,
+                                               AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
+        return &audio_codec;
+    }
+
+    virtual Display* GetDisplay() override { return display_; }
+};
+
+DECLARE_BOARD(MyS3DiyBoard);

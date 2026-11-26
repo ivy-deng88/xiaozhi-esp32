@@ -1,0 +1,12 @@
+{
+    "type": "my-s3-diy",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "my-s3-diy",
+            "sdkconfig_append": [
+                "CONFIG_OLED_SSD1306_128X32=y"
+            ]
+        }
+    ]
+}
