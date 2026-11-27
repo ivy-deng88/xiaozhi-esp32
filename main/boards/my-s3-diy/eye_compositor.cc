@@ -249,10 +249,10 @@ void EyeCompositor::Tick(int64_t now_us) {
     tear_ = pose.tear && blend > 0.60f;
 
     // A tear slides down the lower lid and fades in/out instead of sitting
-    // on the eye as a static dot. One cycle repeats about every 1.4 s.
+    // on the eye as a static dot. One cycle repeats about every 1.6 s.
     if (tear_ && expression_start_us_ >= 0) {
         const float elapsed_s = (now_us - expression_start_us_) / 1000000.0f;
-        constexpr float kTearCycleS = 1.4f;
+        constexpr float kTearCycleS = 1.6f;
         const float p = fmodf(elapsed_s, kTearCycleS) / kTearCycleS;
         tear_y_ = 0.40f + 0.32f * p;
         tear_alpha_ = sinf(p * 3.14159265f);
@@ -391,7 +391,8 @@ void EyeCompositor::Render(uint16_t* out) {
     const float hl_r2 = 0.085f * 0.085f;
     const float hl2_r2 = 0.038f * 0.038f;
     constexpr float kTearX = 0.50f;  // lower-outer corner, away from the pupil
-    const uint16_t tear_color = Blend(style_->iris_inner, style_->highlight, 0.45f);
+    const uint16_t tear_color = Blend(style_->iris, style_->iris_inner, 0.25f);
+    const uint16_t tear_wet_color = Blend(style_->iris_inner, style_->highlight, 0.55f);
 
     // 0 = fully open, 1 = shut. Both lids travel towards a meeting line just
     // below the centre; the bow flattens as they close so they meet cleanly.
@@ -428,9 +429,16 @@ void EyeCompositor::Render(uint16_t* out) {
                 if (upper_lid || lower_lid) {
                     const float crease_dist =
                         upper_lid ? (upper_cover - ny) : (ny - lower_cover);
-                    row[x] = (crease_dist < 0.022f)
-                                 ? Blend(style_->eyelid, style_->sclera_edge, 0.35f)
-                                 : style_->eyelid;
+                    const bool wet_lower_lid = lower_lid && tear_ && tear_alpha_ > 0.10f;
+                    const float crease_width = wet_lower_lid ? 0.034f : 0.022f;
+                    if (crease_dist < crease_width) {
+                        row[x] = wet_lower_lid
+                                     ? Blend(style_->eyelid, tear_wet_color,
+                                             0.55f + 0.35f * tear_alpha_)
+                                     : Blend(style_->eyelid, style_->sclera_edge, 0.35f);
+                    } else {
+                        row[x] = style_->eyelid;
+                    }
                     continue;
                 }
             }
@@ -467,20 +475,25 @@ void EyeCompositor::Render(uint16_t* out) {
             }
 
             // Teardrop on the lower-outer corner: pointed top, round bottom,
-            // pale blue with a small highlight. Slides down and fades in Tick().
+            // dark blue body with an outline and a bright highlight.
             if (tear_ && tear_alpha_ > 0.0f) {
-                constexpr float kTearHalfH = 0.085f;
+                constexpr float kTearHalfH = 0.110f;
                 const float dy = ny - tear_y_;
                 const float taper = Clampf(1.0f + dy / kTearHalfH, 0.0f, 1.0f);
-                const float half_w = 0.018f + 0.030f * taper;
+                const float half_w = 0.022f + 0.040f * taper;
                 const float tx = (nx - kTearX) / half_w;
                 const float ty = dy / kTearHalfH;
-                if (tx * tx + ty * ty < 1.0f) {
-                    row[x] = Blend(row[x], tear_color, 0.85f * tear_alpha_);
-                    const float hx = nx - (kTearX - 0.012f);
-                    const float hy = ny - (tear_y_ - 0.030f);
-                    if (hx * hx + hy * hy < 0.0006f) {
-                        row[x] = Blend(row[x], style_->highlight, 0.85f * tear_alpha_);
+                const float q = tx * tx + ty * ty;
+                if (q < 1.0f) {
+                    if (q > 0.70f) {
+                        row[x] = Blend(row[x], style_->iris_ring, 0.90f * tear_alpha_);
+                    } else {
+                        row[x] = Blend(row[x], tear_color, 0.95f * tear_alpha_);
+                    }
+                    const float hx = nx - (kTearX - 0.018f);
+                    const float hy = ny - (tear_y_ - 0.040f);
+                    if (hx * hx + hy * hy < 0.0010f) {
+                        row[x] = Blend(row[x], style_->highlight, 0.90f * tear_alpha_);
                     }
                 }
             }

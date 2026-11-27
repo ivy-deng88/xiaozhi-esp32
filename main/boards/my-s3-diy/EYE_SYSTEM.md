@@ -286,7 +286,7 @@ EyeCompositor: Eye mode -> speaking
 | `default` | `neutral / robot_2` 及未知表情 | 居中、正常眨眼 |
 | 喜 | `happy / 喜 / glad / delighted` | 半睁笑眼，瞳孔略放大 |
 | 怒 | `angry / 怒 / mad` | 上眼睑压低、瞳孔缩小、短促前视 |
-| 哀 | `sad / 哀 / crying / upset` | 左下视线、下眼睑上抬，外侧浅蓝泪滴下滑并淡出 |
+| 哀 | `sad / 哀 / crying / upset` | 左下视线、下眼睑上抬，下眼睑湿润泪痕 + 外侧泪滴下滑 |
 | 乐 | `laughing / 乐 / joy / funny / silly / delicious` | 强眯眼，保留一条虹膜/瞳孔可见的缝 |
 | 思考 | `thinking / 思考` | 左上视线、瞳孔略缩、缓慢小圈漂移 |
 | 惊 | `surprised / shocked / 惊 / 惊讶` | 睁大眼睛、瞳孔缩小、短暂定住 |
