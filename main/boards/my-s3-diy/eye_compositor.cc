@@ -10,36 +10,46 @@ namespace {
 
 #define TAG "EyeCompositor"
 
-struct EmotionPreset {
-    const char* name;
-    int16_t gaze_x;  // 0..1023, 512 = centre
-    int16_t gaze_y;
-    bool blink;
+struct ExpressionPose {
+    float gaze_x;
+    float gaze_y;
     float iris_scale;
+    float pupil_scale;
+    float openness;
+    float lid_curve;
+    float lower_lift;
+    bool blink;
+    bool tear;
+    int duration_ms;
 };
 
-// Ported from the RoPet eye project: the coordinate pair is the normalised
-// eyeball position that gives each emotion its expression.
-const EmotionPreset kEmotions[] = {
-    {"neutral", 505, 805, true, 1.00f},      {"happy", 520, 1005, true, 1.02f},
-    {"laughing", 500, 1015, true, 1.00f},    {"funny", 520, 25, true, 1.05f},
-    {"sad", 265, 335, true, 0.96f},          {"angry", 700, 510, true, 0.94f},
-    {"crying", 514, 100, true, 0.98f},       {"loving", 510, 540, true, 1.08f},
-    {"embarrassed", 1000, 510, true, 0.98f}, {"surprised", 150, 445, true, 1.18f},
-    {"shocked", 985, 615, true, 1.20f},      {"thinking", 65, 670, true, 0.98f},
-    {"winking", 510, 520, false, 1.00f},     {"cool", 510, 510, true, 1.00f},
-    {"relaxed", 510, 490, true, 0.92f},      {"delicious", 510, 490, true, 1.00f},
-    {"kissy", 1015, 510, true, 1.04f},       {"confident", 890, 650, true, 0.98f},
-    {"sleepy", 535, 605, true, 0.90f},       {"silly", 515, 750, true, 1.02f},
-    {"confused", 1020, 1020, true, 1.00f},
+// Index order must match EyeExpression.
+const ExpressionPose kExpressionPoses[] = {
+    // default
+    {0.00f, 0.00f, 1.00f, 1.00f, 1.00f, 0.00f, 0.00f, true, false, 0},
+    // happy (喜): clearly narrower smile eyes, slightly larger pupil
+    {0.02f, 0.06f, 1.03f, 1.06f, 0.42f, 0.16f, 0.02f, true, false, 3000},
+    // angry (怒): narrowed lid, small pupil, short forward gaze
+    {0.06f, 0.02f, 0.94f, 0.80f, 0.42f, -0.06f, 0.00f, true, false, 2500},
+    // sad (哀): down-left gaze, droopy lower lid, brief tear
+    {-0.18f, 0.16f, 0.96f, 0.92f, 0.62f, 0.08f, 0.12f, true, true, 3000},
+    // laughing (乐): tighter squint, iris centred in a narrow slit
+    {0.00f, 0.02f, 1.00f, 1.00f, 0.12f, 0.12f, 0.06f, false, false, 1600},
+    // thinking: look up-left, slightly smaller pupil, slow drift added in Tick()
+    {-0.55f, -0.45f, 0.94f, 0.96f, 0.86f, 0.00f, 0.00f, true, false, 2500},
+    // surprised: eyes wide open, small pupil, brief hold
+    {0.00f, -0.08f, 1.12f, 0.74f, 1.00f, 0.00f, 0.00f, false, false, 1500},
+    // relaxed / sleepy: half-open eyes, slow blink added in Tick()
+    {0.00f, 0.12f, 0.92f, 0.90f, 0.55f, 0.05f, 0.05f, true, false, 3500},
 };
 
-constexpr int kEmotionCount = sizeof(kEmotions) / sizeof(kEmotions[0]);
+constexpr int64_t kExpressionFadeInUs = 200 * 1000;
+constexpr int64_t kExpressionFadeOutUs = 350 * 1000;
 
 // Blink timing. At the ~16 fps eye refresh rate a short 150 ms blink only
 // covers 2 frames and often skips the fully-closed pose, which reads as a
-// twitch. A fast close, a short fully-closed hold (longer than one frame) and
-// a slightly slower opening make the blink unambiguous and crisp.
+// twitch. A fast close, a short fully-closed hold and a slower opening make
+// the blink unambiguous and crisp.
 constexpr int64_t kBlinkCloseUs = 60 * 1000;
 constexpr int64_t kBlinkHoldUs = 70 * 1000;
 constexpr int64_t kBlinkOpenUs = 110 * 1000;
@@ -47,11 +57,58 @@ constexpr int64_t kBlinkTotalUs = kBlinkCloseUs + kBlinkHoldUs + kBlinkOpenUs;
 
 float Clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+float Lerp(float a, float b, float t) { return a + (b - a) * t; }
+
 int RandomRange(int lo, int hi) {
     if (hi <= lo) {
         return lo;
     }
     return lo + (int)(esp_random() % (uint32_t)(hi - lo + 1));
+}
+
+EyeExpression ResolveExpression(const char* emotion) {
+    if (emotion == nullptr) {
+        return EyeExpression::kDefault;
+    }
+    // English / Chinese names.
+    if (strcmp(emotion, "happy") == 0 || strcmp(emotion, "喜") == 0 ||
+        strcmp(emotion, "glad") == 0 || strcmp(emotion, "delighted") == 0) {
+        return EyeExpression::kHappy;
+    }
+    if (strcmp(emotion, "laughing") == 0 || strcmp(emotion, "乐") == 0 ||
+        strcmp(emotion, "joy") == 0 ||
+        // Legacy names that read as "amused".
+        strcmp(emotion, "funny") == 0 || strcmp(emotion, "silly") == 0 ||
+        strcmp(emotion, "delicious") == 0) {
+        return EyeExpression::kLaughing;
+    }
+    if (strcmp(emotion, "angry") == 0 || strcmp(emotion, "怒") == 0 ||
+        strcmp(emotion, "mad") == 0) {
+        return EyeExpression::kAngry;
+    }
+    if (strcmp(emotion, "sad") == 0 || strcmp(emotion, "哀") == 0 ||
+        strcmp(emotion, "crying") == 0 || strcmp(emotion, "upset") == 0) {
+        return EyeExpression::kSad;
+    }
+    if (strcmp(emotion, "thinking") == 0 || strcmp(emotion, "思考") == 0) {
+        return EyeExpression::kThinking;
+    }
+    if (strcmp(emotion, "surprised") == 0 || strcmp(emotion, "shocked") == 0 ||
+        strcmp(emotion, "惊") == 0 || strcmp(emotion, "惊讶") == 0) {
+        return EyeExpression::kSurprised;
+    }
+    if (strcmp(emotion, "sleepy") == 0 || strcmp(emotion, "relaxed") == 0 ||
+        strcmp(emotion, "cool") == 0 || strcmp(emotion, "困") == 0 ||
+        strcmp(emotion, "放松") == 0) {
+        return EyeExpression::kRelaxed;
+    }
+    // neutral / robot_2 / winking / confused / loving / kissy / embarrassed /
+    // confident / anything unknown -> default.
+    return EyeExpression::kDefault;
+}
+
+const ExpressionPose& PoseFor(EyeExpression expression) {
+    return kExpressionPoses[static_cast<int>(expression)];
 }
 
 }  // namespace
@@ -66,46 +123,32 @@ void EyeCompositor::SetStyle(const EyeStyle* style) {
 }
 
 void EyeCompositor::SetGaze(float x, float y) {
-    gaze_x_ = Clampf(x, -1.0f, 1.0f);
-    gaze_y_ = Clampf(y, -1.0f, 1.0f);
+    manual_gaze_x_ = Clampf(x, -1.0f, 1.0f);
+    manual_gaze_y_ = Clampf(y, -1.0f, 1.0f);
+    gaze_override_ = true;
 }
 
 void EyeCompositor::SetGazeAngle(float degrees) {
     // +-90 degrees maps onto the full horizontal travel of the eyeball.
-    SetGaze(Clampf(degrees / 90.0f, -1.0f, 1.0f), gaze_y_);
+    SetGaze(Clampf(degrees / 90.0f, -1.0f, 1.0f), manual_gaze_y_);
 }
 
-void EyeCompositor::SetGazeRaw(int x, int y) { SetGaze((x - 512) / 512.0f, (y - 512) / 512.0f); }
+void EyeCompositor::SetGazeRaw(int x, int y) {
+    SetGaze((x - 512) / 512.0f, (y - 512) / 512.0f);
+}
 
 void EyeCompositor::SetBlinkEnabled(bool enabled) { blink_enabled_ = enabled; }
 
-void EyeCompositor::SetIrisScale(float scale) { iris_scale_ = Clampf(scale, 0.6f, 1.4f); }
+void EyeCompositor::SetIrisScale(float scale) {
+    manual_iris_scale_ = Clampf(scale, 0.6f, 1.4f);
+    iris_override_ = true;
+}
 
 void EyeCompositor::ApplyModePose() {
-    switch (mode_) {
-        case EyeMode::kIdle:
-            gaze_x_ = 0.0f;
-            gaze_y_ = 0.0f;
-            iris_scale_ = 1.0f;
-            break;
-        case EyeMode::kListening:
-            gaze_x_ = 0.0f;
-            gaze_y_ = -0.05f;
-            // Slightly dilated pupils read as "paying attention".
-            iris_scale_ = 1.10f;
-            break;
-        case EyeMode::kThinking:
-            // Look up and away, as if recalling something.
-            gaze_x_ = -0.72f;
-            gaze_y_ = -0.68f;
-            iris_scale_ = 0.92f;
-            break;
-        case EyeMode::kSpeaking:
-            gaze_x_ = 0.0f;
-            gaze_y_ = 0.0f;
-            iris_scale_ = 1.0f;
-            break;
-    }
+    // Local state feedback is intentionally weak. The actual visible identity
+    // comes from the expression preset; mode only supplies a neutral base.
+    gaze_override_ = false;
+    iris_override_ = false;
     blink_enabled_ = true;
 }
 
@@ -121,32 +164,35 @@ void EyeCompositor::SetMode(EyeMode mode) {
     ESP_LOGI(TAG, "Eye mode -> %s", kModeNames[static_cast<int>(mode_)]);
 }
 
+void EyeCompositor::ApplyExpression(EyeExpression expression, int duration_ms) {
+    expression_ = expression;
+    const ExpressionPose& pose = PoseFor(expression);
+
+    if (expression == EyeExpression::kDefault || duration_ms <= 0) {
+        expression_start_us_ = -1;
+        expression_duration_us_ = 0;
+    } else {
+        expression_start_us_ = last_tick_us_ == 0 ? -1 : last_tick_us_;
+        expression_duration_us_ = (int64_t)duration_ms * 1000LL;
+    }
+
+    static const char* const kExpressionNames[] = {
+        "default", "happy(喜)", "angry(怒)", "sad(哀)", "laughing(乐)",
+        "thinking(思考)", "surprised(惊)", "relaxed(困/放松)"};
+    ESP_LOGI(TAG, "Eye expression -> %s (%d ms)", kExpressionNames[static_cast<int>(expression)],
+             expression == EyeExpression::kDefault ? 0 : duration_ms);
+}
+
 bool EyeCompositor::ApplyEmotion(const char* emotion) {
+    return ApplyEmotion(emotion, PoseFor(ResolveExpression(emotion)).duration_ms);
+}
+
+bool EyeCompositor::ApplyEmotion(const char* emotion, int duration_ms) {
     if (emotion == nullptr) {
         return false;
     }
-    // "neutral" is sent on every listening/idle transition. It must not erase
-    // the pose of the current state animation.
-    if (strcmp(emotion, "neutral") == 0 || strcmp(emotion, "robot_2") == 0) {
-        ApplyModePose();
-        return true;
-    }
-    if (strcmp(emotion, "thinking") == 0) {
-        SetMode(EyeMode::kThinking);
-        // The state pose (look up/away + small orbit) is clearer than the
-        // generic emotion-table preset, so do not overwrite it below.
-        ApplyModePose();
-        return true;
-    }
-    for (int i = 0; i < kEmotionCount; ++i) {
-        if (strcmp(kEmotions[i].name, emotion) == 0) {
-            SetGazeRaw(kEmotions[i].gaze_x, kEmotions[i].gaze_y);
-            SetBlinkEnabled(kEmotions[i].blink);
-            SetIrisScale(kEmotions[i].iris_scale);
-            return true;
-        }
-    }
-    return false;
+    ApplyExpression(ResolveExpression(emotion), duration_ms);
+    return true;
 }
 
 void EyeCompositor::Tick(int64_t now_us) {
@@ -157,32 +203,95 @@ void EyeCompositor::Tick(int64_t now_us) {
     float dt = Clampf((now_us - last_tick_us_) / 1000000.0f, 0.0f, 0.5f);
     last_tick_us_ = now_us;
 
-    // State animation: a small offset added after smoothing so it stays visible
-    // even at the ~16 fps bring-up frame rate.
+    // Expression blend: fade in, hold, fade out. A neutral/default emotion
+    // simply starts the fade-out from the current blend value.
+    if (expression_start_us_ >= 0 && expression_duration_us_ > 0) {
+        const int64_t elapsed = now_us - expression_start_us_;
+        if (elapsed < kExpressionFadeInUs) {
+            expression_blend_ = Clampf((float)elapsed / (float)kExpressionFadeInUs, 0.0f, 1.0f);
+        } else if (elapsed < expression_duration_us_) {
+            expression_blend_ = 1.0f;
+        } else if (elapsed < expression_duration_us_ + kExpressionFadeOutUs) {
+            expression_blend_ =
+                1.0f - (float)(elapsed - expression_duration_us_) / (float)kExpressionFadeOutUs;
+        } else {
+            expression_blend_ = 0.0f;
+            expression_start_us_ = -1;
+            expression_ = EyeExpression::kDefault;
+        }
+    } else if (expression_blend_ > 0.0f) {
+        expression_blend_ -= dt / (kExpressionFadeOutUs / 1000000.0f);
+        if (expression_blend_ <= 0.0f) {
+            expression_blend_ = 0.0f;
+            expression_ = EyeExpression::kDefault;
+        }
+    }
+
+    const ExpressionPose& pose = PoseFor(expression_);
+    const float blend = expression_blend_;
+
+    // Base pose comes from the mode, or from a manual gaze/iris override
+    // (reserved for DOA). Expressions override it while active.
+    float base_gaze_x = 0.0f;
+    float base_gaze_y = 0.0f;
+    float base_iris = iris_override_ ? manual_iris_scale_ : 1.0f;
+    if (gaze_override_) {
+        base_gaze_x = manual_gaze_x_;
+        base_gaze_y = manual_gaze_y_;
+    }
+    gaze_x_ = Lerp(base_gaze_x, pose.gaze_x, blend);
+    gaze_y_ = Lerp(base_gaze_y, pose.gaze_y, blend);
+    iris_scale_ = Lerp(base_iris, pose.iris_scale, blend);
+    pupil_scale_ = Lerp(1.0f, pose.pupil_scale, blend);
+    base_openness_ = Lerp(1.0f, pose.openness, blend);
+    lid_curve_ = pose.lid_curve * blend;
+    lower_lift_ = pose.lower_lift * blend;
+    tear_ = pose.tear && blend > 0.60f;
+
+    // A tear slides down the lower lid and fades in/out instead of sitting
+    // on the eye as a static dot. One cycle repeats about every 1.4 s.
+    if (tear_ && expression_start_us_ >= 0) {
+        const float elapsed_s = (now_us - expression_start_us_) / 1000000.0f;
+        constexpr float kTearCycleS = 1.4f;
+        const float p = fmodf(elapsed_s, kTearCycleS) / kTearCycleS;
+        tear_y_ = 0.40f + 0.32f * p;
+        tear_alpha_ = sinf(p * 3.14159265f);
+        if (elapsed_s < 0.15f) {
+            tear_alpha_ = 0.0f;
+        }
+    } else {
+        tear_alpha_ = 0.0f;
+    }
+
+    // Weak state animation: just enough local feedback, never a big sweep.
     if (mode_start_us_ == 0) {
         mode_start_us_ = now_us;
     }
     const float mt = (now_us - mode_start_us_) / 1000000.0f;
     switch (mode_) {
         case EyeMode::kIdle:
-            anim_x_ = 0.12f * sinf(mt * 0.50f);
-            anim_y_ = 0.08f * sinf(mt * 0.35f + 1.2f);
+            anim_x_ = 0.06f * sinf(mt * 0.50f);
+            anim_y_ = 0.04f * sinf(mt * 0.35f + 1.2f);
             break;
         case EyeMode::kListening:
-            // Clear left-right scanning: this is the "I hear you" cue.
-            anim_x_ = 0.60f * sinf(mt * 1.10f);
-            anim_y_ = 0.05f * sinf(mt * 1.80f);
+            anim_x_ = 0.08f * sinf(mt * 1.10f);
+            anim_y_ = 0.02f * sinf(mt * 1.80f);
             break;
         case EyeMode::kThinking:
-            // Small circular drift around the up/away pose.
-            anim_x_ = 0.12f * sinf(mt * 1.30f);
-            anim_y_ = 0.12f * cosf(mt * 1.30f);
+            anim_x_ = 0.06f * sinf(mt * 1.30f);
+            anim_y_ = 0.05f * cosf(mt * 1.30f);
             break;
         case EyeMode::kSpeaking:
-            // Speech-like nodding, with a little side-to-side motion.
-            anim_x_ = 0.08f * sinf(mt * 2.00f);
-            anim_y_ = 0.32f * sinf(mt * 6.00f);
+            anim_x_ = 0.03f * sinf(mt * 2.00f);
+            anim_y_ = 0.08f * sinf(mt * 6.00f);
             break;
+    }
+
+    // The thinking expression adds a slow circular drift around the up-left
+    // pose while it is active.
+    if (expression_ == EyeExpression::kThinking && expression_blend_ > 0.0f) {
+        anim_x_ += 0.07f * sinf(mt * 1.30f) * expression_blend_;
+        anim_y_ += 0.07f * cosf(mt * 1.30f) * expression_blend_;
     }
 
     // Critically damped-ish smoothing towards the gaze target (~180 ms).
@@ -190,30 +299,30 @@ void EyeCompositor::Tick(int64_t now_us) {
     cur_x_ += (gaze_x_ - cur_x_) * alpha;
     cur_y_ += (gaze_y_ - cur_y_) * alpha;
 
-    // Blink state machine.
+    // Blink state machine. The expression controls the base openness; blink
+    // only multiplies it so blinks still close fully during a smile.
+    const bool blink_allowed = blend > 0.5f ? pose.blink : blink_enabled_;
     if (blink_start_us_ >= 0) {
         int64_t elapsed = now_us - blink_start_us_;
         if (elapsed >= blink_duration_us_) {
             blink_start_us_ = -1;
-            openness_ = 1.0f;
+            blink_factor_ = 1.0f;
+        } else if (elapsed < kBlinkCloseUs) {
+            float p = (float)elapsed / (float)kBlinkCloseUs;
+            p = p * p * (3.0f - 2.0f * p);
+            blink_factor_ = 1.0f - p;
+        } else if (elapsed < kBlinkCloseUs + kBlinkHoldUs) {
+            blink_factor_ = 0.0f;
         } else {
-            if (elapsed < kBlinkCloseUs) {
-                float p = (float)elapsed / (float)kBlinkCloseUs;
-                p = p * p * (3.0f - 2.0f * p);
-                openness_ = 1.0f - p;
-            } else if (elapsed < kBlinkCloseUs + kBlinkHoldUs) {
-                openness_ = 0.0f;
-            } else {
-                float p =
-                    (float)(elapsed - kBlinkCloseUs - kBlinkHoldUs) / (float)kBlinkOpenUs;
-                p = Clampf(p, 0.0f, 1.0f);
-                p = p * p * (3.0f - 2.0f * p);
-                openness_ = p;
-            }
+            float p =
+                (float)(elapsed - kBlinkCloseUs - kBlinkHoldUs) / (float)kBlinkOpenUs;
+            p = Clampf(p, 0.0f, 1.0f);
+            p = p * p * (3.0f - 2.0f * p);
+            blink_factor_ = p;
         }
     } else {
-        openness_ = 1.0f;
-        if (blink_enabled_ && now_us >= next_blink_us_) {
+        blink_factor_ = 1.0f;
+        if (blink_allowed && now_us >= next_blink_us_) {
             blink_start_us_ = now_us;
             blink_duration_us_ = kBlinkTotalUs;
             int lo = 2500;
@@ -234,9 +343,15 @@ void EyeCompositor::Tick(int64_t now_us) {
                 default:
                     break;
             }
+            if (expression_ == EyeExpression::kRelaxed && blend > 0.5f) {
+                lo = 4000;
+                hi = 7000;
+            }
             next_blink_us_ = now_us + blink_duration_us_ + RandomRange(lo, hi) * 1000LL;
         }
     }
+
+    openness_ = Clampf(base_openness_ * blink_factor_, 0.0f, 1.0f);
 }
 
 uint16_t EyeCompositor::Blend(uint16_t a, uint16_t b, float t) {
@@ -268,15 +383,18 @@ void EyeCompositor::Render(uint16_t* out) {
     const float oy = Clampf(cur_y_ + anim_y_, -1.0f, 1.0f) * 0.34f;
 
     const float iris_r = 0.50f * iris_scale_;
-    const float pupil_r = 0.22f * iris_scale_;
     const float ring_r = iris_r * 0.92f;
+    float pupil_r = 0.22f * iris_scale_ * pupil_scale_;
+    if (pupil_r > ring_r * 0.90f) {
+        pupil_r = ring_r * 0.90f;
+    }
     const float hl_r2 = 0.085f * 0.085f;
     const float hl2_r2 = 0.038f * 0.038f;
+    constexpr float kTearX = 0.50f;  // lower-outer corner, away from the pupil
+    const uint16_t tear_color = Blend(style_->iris_inner, style_->highlight, 0.45f);
 
     // 0 = fully open, 1 = shut. Both lids travel towards a meeting line just
-    // below the centre; the arc shrinks as they close so they meet cleanly
-    // instead of leaving a slit. At full closure the eye is a dark lid with a
-    // visible crease, not a featureless black disc.
+    // below the centre; the bow flattens as they close so they meet cleanly.
     const float lid = 1.0f - openness_;
     constexpr float kMeetY = 0.40f;
     const float upper_edge = -1.0f + lid * (kMeetY + 1.0f);
@@ -298,16 +416,16 @@ void EyeCompositor::Render(uint16_t* out) {
             }
 
             if (lid > 0.0f) {
-                // The lid edges are bowed, but the bow flattens as the lids
-                // meet so there is no permanent gap at full closure.
-                const float arc = 0.22f * (1.0f - nx * nx) * (1.0f - lid);
-                const float upper_cover = upper_edge - arc;
-                const float lower_cover = lower_edge + arc;
+                const float bow = (1.0f - nx * nx);
+                const float arc = 0.22f * bow * (1.0f - lid);
+                // lid_curve shifts BOTH lid margins along the same arc, so a
+                // fully closed eye becomes a `^^` smile instead of a slit.
+                // Positive: upward arc (happy/laughing); negative: furrow (angry).
+                const float upper_cover = upper_edge - arc - lid_curve_ * bow;
+                const float lower_cover = lower_edge + arc - lid_curve_ * bow + lower_lift_ * bow;
                 const bool upper_lid = ny < upper_cover;
                 const bool lower_lid = ny > lower_cover;
                 if (upper_lid || lower_lid) {
-                    // A light crease along the lid margin makes the blink read
-                    // clearly against the black background.
                     const float crease_dist =
                         upper_lid ? (upper_cover - ny) : (ny - lower_cover);
                     row[x] = (crease_dist < 0.022f)
@@ -329,7 +447,6 @@ void EyeCompositor::Render(uint16_t* out) {
             } else if (d < iris_r) {
                 row[x] = style_->iris_ring;
             } else {
-                // Sclera, with a soft vignette towards the rim.
                 float v = r2 > 0.72f ? (r2 - 0.72f) / 0.28f : 0.0f;
                 row[x] = Blend(style_->sclera, style_->sclera_edge, v * 0.85f);
             }
@@ -346,6 +463,25 @@ void EyeCompositor::Render(uint16_t* out) {
                 const float sy = ny - (oy + 0.15f);
                 if (sx * sx + sy * sy < hl2_r2) {
                     row[x] = Blend(row[x], style_->highlight, 0.55f);
+                }
+            }
+
+            // Teardrop on the lower-outer corner: pointed top, round bottom,
+            // pale blue with a small highlight. Slides down and fades in Tick().
+            if (tear_ && tear_alpha_ > 0.0f) {
+                constexpr float kTearHalfH = 0.085f;
+                const float dy = ny - tear_y_;
+                const float taper = Clampf(1.0f + dy / kTearHalfH, 0.0f, 1.0f);
+                const float half_w = 0.018f + 0.030f * taper;
+                const float tx = (nx - kTearX) / half_w;
+                const float ty = dy / kTearHalfH;
+                if (tx * tx + ty * ty < 1.0f) {
+                    row[x] = Blend(row[x], tear_color, 0.85f * tear_alpha_);
+                    const float hx = nx - (kTearX - 0.012f);
+                    const float hy = ny - (tear_y_ - 0.030f);
+                    if (hx * hx + hy * hy < 0.0006f) {
+                        row[x] = Blend(row[x], style_->highlight, 0.85f * tear_alpha_);
+                    }
                 }
             }
         }

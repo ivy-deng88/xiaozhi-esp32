@@ -199,6 +199,23 @@ private:
                 settings.SetString("style", style);
                 return true;
             });
+
+        mcp_server.AddTool(
+            "self.eye.set_emotion",
+            "临时切换双眼表情，持续数秒后自动恢复。视觉状态只有 default/喜/怒/哀/乐；"
+            "happy/angry/sad/laughing 等旧表情名会自动映射到这五种状态。",
+            PropertyList({
+                Property("emotion", kPropertyTypeString, std::string("neutral")),
+                Property("duration_ms", kPropertyTypeInteger, 3000, 200, 10000),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                auto emotion = properties["emotion"].value<std::string>();
+                int duration_ms = properties["duration_ms"].value<int>();
+                Application::GetInstance().Schedule([this, emotion, duration_ms]() {
+                    display_->eyes()->SetEmotion(emotion.c_str(), duration_ms);
+                });
+                return true;
+            });
     }
 
     void InitializeButtons() {

@@ -112,9 +112,27 @@ export IDF_COMPONENT_STORAGE_URL="https://components-file.espressif.cn"
 
 ## 烧录
 
+**推荐直接运行板级脚本**（自动 source ESP-IDF、编译、烧录、打开 monitor）：
+
 ```bash
-idf.py -p /dev/ttyUSB0 flash monitor
+./main/boards/my-s3-diy/flash.sh                    # 默认 /dev/ttyUSB0
+./main/boards/my-s3-diy/flash.sh /dev/ttyACM0       # 指定串口
+SKIP_BUILD=1 ./main/boards/my-s3-diy/flash.sh      # 跳过编译，只刷现有 build/
 ```
+
+脚本内已固定 ESP-IDF 路径为 `/home/lrbmike/esp/esp-idf/export.sh`，无需手动 source。
+
+脚本内部固定用 `python3 scripts/build.py ...` 编译、再用 `python3 "$IDF_PATH/tools/idf.py"`
+烧录，避免 Python 路径混用。原因：裸 `idf.py` 的 shebang 走 `.../bin/python`，而
+`scripts/build.py` 配置的 CMake 缓存记的是 `.../bin/python3`。ESP-IDF 要求两者路径字符串完全一致，
+混用时会报：
+
+```text
+'.../bin/python' is currently active in the environment while the project was
+configured with '.../bin/python3'. Run 'idf.py fullclean' to start again.
+```
+
+用脚本就不会再遇到这个问题。
 
 `/dev/ttyUSB0` 是板子右侧 FTDI 串口；如果你的系统里不是这个编号，用
 `ls /dev/ttyUSB* /dev/ttyACM*` 查看。也可以直接刷合并镜像：
@@ -137,18 +155,15 @@ esptool --chip esp32s3 -p /dev/ttyUSB0 -b 460800 write-flash 0x0 build/merged-bi
 
 ### 眼睛状态动效
 
-| 设备状态 | 眼睛表现 |
+| 触发源 | 眼睛表现 |
 | :--- | :--- |
-| 待机 | 缓慢漂移、偶尔眨眼 |
-| 聆听 | 瞳孔放大、明显左右扫视、眨眼变慢 |
-| 思考 | 识别到用户说话后自动触发；视线左上、小圆环缓慢移动、瞳孔略缩 |
-| 说话 | 明显上下点头、眨眼加快 |
-| 服务端 emotion | 临时覆盖基础姿态（happy/sad/thinking 等） |
+| 本地四态（待机/聆听/思考/说话） | 只做轻微基础姿态和正常眨眼，不再大幅扫视/转圈/点头 |
+| 服务端 `llm.emotion` | 映射到五种视觉状态，优先级高于基础姿态，持续约 2–4 秒后淡出 |
+| MCP `self.eye.set_emotion` | 手动/显式触发同一套表情，可指定持续时间 |
 
 > 固件没有独立的“思考中”设备状态，所以 `SetChatMessage("user", ...)`
-> （服务端识别出用户这句话）时先切到思考动效，直到 TTS 开始进入说话动效。
-> 串口日志出现 `EyeCompositor: Eye mode -> listening/thinking/speaking`
-> 就说明状态切换已经生效。
+> （服务端识别出用户这句话）时仍会进入本地思考基础姿态，但视觉上已经弱化。
+> 串口日志 `Eye mode -> ...` 看本地状态，`Eye expression -> ...` 看表情事件。
 
 ## 单眼调试（可选）
 
@@ -197,9 +212,35 @@ self.eye.set_style  {"style": "dark"}
 
 ## 表情
 
-`eye_compositor.cc` 里有一张 21 项的表情表（来自 RoPet），每项是
-`{名字, 视线 x, 视线 y, 是否眨眼, 虹膜缩放}`，坐标 0–1023、512 为正中。
-应用层调用 `SetEmotion("happy")` 就会切过去，平滑过渡 + 随机眨眼是自动的。
+视觉状态共 **8 种**：`default` + `喜 / 怒 / 哀 / 乐 / 思考 / 惊 / 困放松`。
+
+| 视觉状态 | 触发名 | 表现 |
+| :--- | :--- | :--- |
+| `default` | `neutral / robot_2` 及未知表情 | 居中、正常眨眼 |
+| 喜 | `happy / 喜 / glad / delighted` | 半睁笑眼，瞳孔略放大 |
+| 怒 | `angry / 怒 / mad` | 上眼睑压低，瞳孔缩小 |
+| 哀 | `sad / 哀 / crying / upset` | 左下视线，泪滴下滑淡出 |
+| 乐 | `laughing / 乐 / joy / funny / silly / delicious` | 强眯眼，保留虹膜/瞳孔缝 |
+| 思考 | `thinking / 思考` | 视线左上、瞳孔略缩、缓慢小圈漂移 |
+| 惊 | `surprised / shocked / 惊 / 惊讶` | 眼睛睁大、瞳孔缩小、短暂定住 |
+| 困放松 | `sleepy / relaxed / cool / 困 / 放松` | 半睁、慢眨眼、轻微下垂 |
+
+旧 RoPet 21 项表情名仍被接受，但只作为输入别名映射到上述 8 种状态，不再各自独立渲染。
+用户语句到达时本地会立即触发“思考”，服务端后续 `llm.emotion` 会覆盖它。
+表情淡入约 200 ms、默认持续 1.2–3.5 秒、淡出约 350 ms，然后回到当前本地基础姿态。
+
+手动调试：
+
+```
+self.eye.set_emotion  {"emotion": "乐", "duration_ms": 3000}
+```
+
+串口会先打印服务端/MCP 原始表情，再打印映射后的视觉状态：
+
+```text
+Application: LLM emotion: happy
+EyeCompositor: Eye expression -> happy(喜) (3000 ms)
+```
 
 ## 已知限制
 

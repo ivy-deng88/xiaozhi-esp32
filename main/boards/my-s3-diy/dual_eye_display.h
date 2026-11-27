@@ -23,6 +23,7 @@ public:
 
     // Only the emotion is rendered here; text goes to the OLED.
     bool SetEmotion(const char* emotion) override;
+    bool SetEmotion(const char* emotion, int duration_ms);
     void SetStatus(const char*) override {}
     void SetChatMessage(const char*, const char*) override {}
 

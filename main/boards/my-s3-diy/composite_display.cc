@@ -77,6 +77,9 @@ void CompositeDisplay::SetChatMessage(const char* role, const char* content) {
     if (eyes_ != nullptr && role != nullptr && strcmp(role, "user") == 0 && content != nullptr &&
         content[0] != '\0') {
         eyes_->SetMode(EyeMode::kThinking);
+        // Show the thinking pose immediately instead of waiting for the
+        // server's llm.emotion; a later emotion will override it.
+        eyes_->SetEmotion("thinking", 2500);
     }
 
     // Streaming user/assistant subtitles are deliberately kept off the OLED:

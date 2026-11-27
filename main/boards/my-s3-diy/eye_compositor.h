@@ -5,12 +5,27 @@
 
 #include "eye_style.h"
 
-// Coarse device-state animation layered under the emotion presets.
+// Coarse device-state animation layered under the expression presets.
+// Kept for local feedback, but deliberately weak: the visible result is
+// dominated by the eight expression presets below.
 enum class EyeMode {
     kIdle,
     kListening,
     kThinking,
     kSpeaking,
+};
+
+// Only eight visual states are rendered. All legacy emotion names are mapped
+// onto these states (or default) by ApplyEmotion().
+enum class EyeExpression {
+    kDefault,
+    kHappy,
+    kAngry,
+    kSad,
+    kLaughing,
+    kThinking,
+    kSurprised,
+    kRelaxed,
 };
 
 // Procedural eye renderer.
@@ -30,15 +45,17 @@ public:
     void SetGaze(float x, float y);
     // Gaze from a horizontal bearing in degrees (-90 .. +90), 0 = straight ahead.
     void SetGazeAngle(float degrees);
-    // Gaze from the 0..1023 coordinates used by the emotion table.
+    // Gaze from the 0..1023 coordinates used by legacy emotion tables.
     void SetGazeRaw(int x, int y);
 
     void SetBlinkEnabled(bool enabled);
     void SetIrisScale(float scale);
     void SetMode(EyeMode mode);
 
-    // Apply one of the 21 emotion presets. Returns false for unknown names.
+    // Map any supported emotion name (English, Chinese or legacy) to one of
+    // the five visual states. Returns false only for a null pointer.
     bool ApplyEmotion(const char* emotion);
+    bool ApplyEmotion(const char* emotion, int duration_ms);
 
     // Advance the animation state machine. Call once per frame.
     void Tick(int64_t now_us);
@@ -51,6 +68,7 @@ public:
 private:
     static uint16_t Blend(uint16_t a, uint16_t b, float t);
     void ApplyModePose();
+    void ApplyExpression(EyeExpression expression, int duration_ms);
 
     int width_;
     int height_;
@@ -59,20 +77,39 @@ private:
     EyeMode mode_ = EyeMode::kIdle;
     int64_t mode_start_us_ = 0;
 
-    float gaze_x_ = 0.0f;  // target
+    EyeExpression expression_ = EyeExpression::kDefault;
+    int64_t expression_start_us_ = -1;
+    int64_t expression_duration_us_ = 0;
+    float expression_blend_ = 0.0f;
+
+    float manual_gaze_x_ = 0.0f;
+    float manual_gaze_y_ = 0.0f;
+    bool gaze_override_ = false;
+    float manual_iris_scale_ = 1.0f;
+    bool iris_override_ = false;
+
+    float gaze_x_ = 0.0f;  // smoothed target
     float gaze_y_ = 0.0f;
     float cur_x_ = 0.0f;  // smoothed current position
     float cur_y_ = 0.0f;
-    float anim_x_ = 0.0f;  // state-animation offset, added after smoothing
+    float anim_x_ = 0.0f;  // weak state-animation offset, added after smoothing
     float anim_y_ = 0.0f;
 
     float iris_scale_ = 1.0f;
+    float pupil_scale_ = 1.0f;
+    float base_openness_ = 1.0f;
+    float lid_curve_ = 0.0f;
+    float lower_lift_ = 0.0f;
+    bool tear_ = false;
+    float tear_y_ = 0.45f;
+    float tear_alpha_ = 0.0f;
     bool blink_enabled_ = true;
 
     int64_t next_blink_us_ = 0;
     int64_t blink_start_us_ = -1;
     int64_t blink_duration_us_ = 0;
     int64_t last_tick_us_ = 0;
+    float blink_factor_ = 1.0f;
     float openness_ = 1.0f;
 };
 

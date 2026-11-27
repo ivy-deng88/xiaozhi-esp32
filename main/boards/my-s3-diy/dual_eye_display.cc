@@ -93,10 +93,11 @@ void DualEyeDisplay::Unlock() {
 }
 
 bool DualEyeDisplay::SetEmotion(const char* emotion) {
-    if (!compositor_.ApplyEmotion(emotion)) {
-        return false;
-    }
-    return true;
+    return compositor_.ApplyEmotion(emotion);
+}
+
+bool DualEyeDisplay::SetEmotion(const char* emotion, int duration_ms) {
+    return compositor_.ApplyEmotion(emotion, duration_ms);
 }
 
 void DualEyeDisplay::SetGazeAngle(float degrees) { compositor_.SetGazeAngle(degrees); }
