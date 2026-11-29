@@ -25,17 +25,18 @@
 // GND and 3V3 respectively so they occupy the I2S left/right slots.
 // Set DUAL_MIC_ENABLED to 0 to fall back to the original single microphone.
 // DUAL_MIC_DISTANCE_MM is the measured centre-to-centre spacing between the
-// two INMP441 pickup holes (currently about 55 mm on this breadboard).
+// two INMP441 pickup holes (currently about 130 mm on the C-board layout).
 #define DUAL_MIC_ENABLED 1
-#define DUAL_MIC_DISTANCE_MM 55
+#define DUAL_MIC_DISTANCE_MM 130
 
-// The A-board (left channel) INMP441 is currently much quieter than the
-// B-board mic. This gain is applied only to the left channel before AFE/DOA.
+// The left-channel INMP441 is currently much quieter than the right one.
+// This gain is applied only to the left channel before AFE/DOA.
 #define DUAL_MIC_LEFT_GAIN 3.0f
 
-#define AUDIO_I2S_MIC_GPIO_WS GPIO_NUM_4
-#define AUDIO_I2S_MIC_GPIO_SCK GPIO_NUM_5
-#define AUDIO_I2S_MIC_GPIO_DIN GPIO_NUM_6
+// I2S mic pins moved to the lower left header, next to the C board.
+#define AUDIO_I2S_MIC_GPIO_WS GPIO_NUM_10
+#define AUDIO_I2S_MIC_GPIO_SCK GPIO_NUM_11
+#define AUDIO_I2S_MIC_GPIO_DIN GPIO_NUM_12
 #define AUDIO_I2S_SPK_GPIO_DOUT GPIO_NUM_7
 #define AUDIO_I2S_SPK_GPIO_BCLK GPIO_NUM_15
 #define AUDIO_I2S_SPK_GPIO_LRCK GPIO_NUM_16
@@ -58,10 +59,9 @@
 #define BUILTIN_LED_GPIO GPIO_NUM_48
 
 // OLED (I2C) : status / subtitle surface.
-// Keep the bread-compact-wifi pins so the already-working breadboard wiring
-// does not have to be moved when switching from the official firmware.
-#define DISPLAY_SDA_PIN GPIO_NUM_41
-#define DISPLAY_SCL_PIN GPIO_NUM_42
+// The current breadboard uses GPIO42 for SDA and GPIO41 for SCL.
+#define DISPLAY_SDA_PIN GPIO_NUM_42
+#define DISPLAY_SCL_PIN GPIO_NUM_41
 #define DISPLAY_WIDTH 128
 
 #if defined(CONFIG_OLED_SSD1306_128X64)

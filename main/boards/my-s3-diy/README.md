@@ -24,11 +24,11 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 | :--- | :--- | :--- |
 | 0 | BOOT 按键 | 板载；启动时按下进配网，运行中按下切对话 |
 | 48 | 板载 WS2812 | 状态灯 |
-| 41 / 42 | OLED SDA / SCL | 400 kHz，沿用官方 bread-compact-wifi 接线 |
+| 42 / 41 | OLED SDA / SCL | 400 kHz，SDA=GPIO42，SCL=GPIO41 |
 | 21 / 47 / 38 / 40 | 双屏 SCLK / MOSI / DC / RST | SPI2，右侧排针 |
 | 13 / 14 | 左眼 CS / 右眼 CS | 左侧排针 |
 | 17 | 空闲 | 7 针圆屏没有 BLK，背光在模块内部常亮 |
-| 4 / 5 / 6 | 双麦 WS / SCK / SD | 两只 INMP441 共用，SD 并联到 6 |
+| 10 / 11 / 12 | 双麦 WS / SCK / SD | 两只 INMP441 共用，SD 并联到 12 |
 | 15 / 16 / 7 | 功放 BCLK / LRCK / DIN | 与麦克风独立时钟 |
 | 47 / 40 / 39 | 原 CHAT / VOL+ / VOL− | 当前均为 NC，未接线 |
 | 0 | BOOT | 配网 / 切对话 |
@@ -66,22 +66,22 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 
 ### 双麦接法与声源定位（第四步当前阶段）
 
-两只 INMP441 共用 `SCK=GPIO5`、`WS=GPIO4` 和 `SD=GPIO6`，不增加新的 GPIO；
+两只 INMP441 共用 `SCK=GPIO11`、`WS=GPIO10` 和 `SD=GPIO12`，走左侧排针下部；
 靠 `L/R` 引脚区分左右声道：
 
 | INMP441 | VDD | GND | L/R | SCK | WS | SD |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 麦 A（左声道） | 3.3V | GND | **GND** | GPIO5 | GPIO4 | GPIO6 |
-| 麦 B（右声道） | 3.3V | GND | **3.3V** | GPIO5 | GPIO4 | GPIO6 |
+| 麦 A（左声道） | 3.3V | GND | **GND** | GPIO11 | GPIO10 | GPIO12 |
+| 麦 B（右声道） | 3.3V | GND | **3.3V** | GPIO11 | GPIO10 | GPIO12 |
 
-> 两只麦的 `SD` 是并联到同一根 GPIO6 的；`L/R` 一个接 GND、一个接 3.3V。
+> 两只麦的 `SD` 是并联到同一根 GPIO12 的；`L/R` 一个接 GND、一个接 3.3V。
 > 不要把两只麦都接成左声道，否则拿不到左右时间差。
 
 `config.h` 里：
 
 ```c
 #define DUAL_MIC_ENABLED 1
-#define DUAL_MIC_DISTANCE_MM 55
+#define DUAL_MIC_DISTANCE_MM 130
 ```
 
 `DUAL_MIC_DISTANCE_MM` 要改成两只麦实际中心间距。底层 I2S 仍按立体声读取两只 INMP441，
@@ -100,9 +100,9 @@ DOA 只在 AFE 的 VAD 判定“有人说话”时计算和打印。静音、风
 日志中的 `DOA angle` 是**锁定后的目标角度**，`raw` 是当前帧瞬时值：
 
 ```text
-DualMicAudio: DOA worker ready: rate=16000 dist=55mm max_lag=4
-DualMicAudio: DOA angle=12.3 deg raw=18.9 delay=0.55 conf=0.71 ratio=1.4 dist=55mm (+right)
-DualMicAudio: DOA suppressed hold=12.3 conf=0.08 rms=18133/1 ratio=18133.0 dist=55mm
+DualMicAudio: DOA worker ready: rate=16000 dist=130mm max_lag=8
+DualMicAudio: DOA angle=12.3 deg raw=18.9 delay=0.55 conf=0.71 ratio=1.4 dist=130mm (+right)
+DualMicAudio: DOA suppressed hold=12.3 conf=0.08 rms=18133/1 ratio=18133.0 dist=130mm
 ```
 
 `+` 表示声源在右侧，`-` 表示左侧；当前固件正数不显示 `+`，所以 `12.3` 就是 `+12.3°`。
