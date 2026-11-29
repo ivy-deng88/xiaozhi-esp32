@@ -16,9 +16,16 @@ constexpr float kPi = 3.14159265f;
 constexpr float kRadToDeg = 180.0f / kPi;
 constexpr float kMinConfidence = 0.35f;
 constexpr float kMinRms = 40.0f;
-constexpr float kMaxRmsRatio = 6.0f;
-constexpr int kMinValidRuns = 3;
+constexpr float kMaxRmsRatio = 2.5f;
+constexpr int kMinValidRuns = 5;
 constexpr int kLogIntervalMs = 500;
+
+// Servo-facing target lock: reject outliers, then move slowly toward the
+// median of recent valid bearings. Invalid windows hold the previous target.
+constexpr float kLockConfidence = 0.50f;
+constexpr float kLockMaxRatio = 2.0f;
+constexpr float kLockDeadbandDeg = 5.0f;
+constexpr float kLockSlewDegPerSec = 20.0f;
 }  // namespace
 
 void DualMicDoaProcessor::Init(int sample_rate, int mic_distance_mm) {
@@ -54,6 +61,8 @@ void DualMicDoaProcessor::SetVoiceActive(bool active) {
     const bool was_active = voice_active_.exchange(active);
     if (active && !was_active) {
         reset_window_.store(true);
+        angle_history_count_ = 0;
+        angle_history_index_ = 0;
     }
     if (!active) {
         valid_count_ = 0;
@@ -95,6 +104,7 @@ void DualMicDoaProcessor::Task() {
             window_count_ = 0;
             process_counter_ = 0;
             valid_count_ = 0;
+            last_lock_ticks_ = xTaskGetTickCount();
         }
         if (!voice_active_.load()) {
             // Keep draining the queue, but never compute/log DOA outside speech.
@@ -204,24 +214,65 @@ void DualMicDoaProcessor::Compute() {
     const float usable_delay =
         std::max(-max_delay_samples, std::min(max_delay_samples, signed_delay));
 
+    float angle = smoothed_angle_;
     if (accepted) {
         const float sin_theta = usable_delay / max_delay_samples;
-        const float angle = asinf(sin_theta) * kRadToDeg;
+        angle = asinf(sin_theta) * kRadToDeg;
         smoothed_angle_ += (angle - smoothed_angle_) * 0.35f;
+
+        if (confidence > kLockConfidence && rms_ratio < kLockMaxRatio) {
+            angle_history_[angle_history_index_] = angle;
+            angle_history_index_ = (angle_history_index_ + 1) % kAngleHistorySize;
+            if (angle_history_count_ < kAngleHistorySize) {
+                ++angle_history_count_;
+            }
+        }
     }
 
     const TickType_t now = xTaskGetTickCount();
+
+    // Target lock: median of recent valid angles removes single-frame
+    // outliers, then a deadband and slew limit keep a future servo from
+    // chasing reflections. Invalid windows simply hold the previous target.
+    if (angle_history_count_ == kAngleHistorySize) {
+        float median_samples[kAngleHistorySize];
+        memcpy(median_samples, angle_history_, sizeof(median_samples));
+        std::nth_element(median_samples, median_samples + kAngleHistorySize / 2,
+                         median_samples + kAngleHistorySize);
+        const float median_angle = median_samples[kAngleHistorySize / 2];
+
+        if (!lock_initialized_) {
+            locked_angle_.store(median_angle);
+            lock_initialized_ = true;
+            last_lock_ticks_ = now;
+        } else {
+            const float current = locked_angle_.load();
+            const float delta = median_angle - current;
+            if (fabsf(delta) >= kLockDeadbandDeg) {
+                float dt_s = static_cast<float>(now - last_lock_ticks_) *
+                             (portTICK_PERIOD_MS / 1000.0f);
+                if (dt_s <= 0.0f || dt_s > 0.5f) {
+                    dt_s = 0.04f;
+                }
+                const float step = std::min(fabsf(delta), kLockSlewDegPerSec * dt_s);
+                locked_angle_.store(current + (delta > 0.0f ? step : -step));
+                last_lock_ticks_ = now;
+            }
+        }
+    }
+
     if (now - last_log_ticks_ < pdMS_TO_TICKS(kLogIntervalMs)) {
         return;
     }
     last_log_ticks_ = now;
+    const float locked = locked_angle_.load();
     if (accepted) {
         ESP_LOGI(TAG,
-                 "DOA angle=%.1f deg delay=%.2f conf=%.2f ratio=%.1f dist=%dmm (+right)",
-                 smoothed_angle_, usable_delay, confidence, rms_ratio, mic_distance_mm_);
+                 "DOA angle=%.1f deg raw=%.1f delay=%.2f conf=%.2f ratio=%.1f dist=%dmm (+right)",
+                 locked, angle, usable_delay, confidence, rms_ratio, mic_distance_mm_);
     } else {
-        ESP_LOGI(TAG, "DOA suppressed conf=%.2f rms=%.0f/%.0f ratio=%.1f dist=%dmm", confidence,
-                 rms_l, rms_r, rms_ratio, mic_distance_mm_);
+        ESP_LOGI(TAG, "DOA suppressed hold=%.1f conf=%.2f rms=%.0f/%.0f ratio=%.1f dist=%dmm",
+                 locked, confidence, rms_l, rms_r, rms_ratio, mic_distance_mm_);
     }
 }
 

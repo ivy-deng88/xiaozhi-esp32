@@ -22,12 +22,14 @@ public:
     void Deinit();
     void Feed(const int16_t* interleaved, int slots);
     void SetVoiceActive(bool active);
+    float GetLockedAngle() const { return locked_angle_.load(); }
 
 private:
     static constexpr int kFramesPerFeed = 160;   // 10 ms @ 16 kHz
     static constexpr int kQueueLength = 32;
     static constexpr int kWindowFrames = 1280;  // 80 ms @ 16 kHz
     static constexpr int kMaxLag = 16;
+    static constexpr int kAngleHistorySize = 7;
 
     struct Frame {
         int frames;
@@ -54,6 +56,14 @@ private:
     float smoothed_angle_ = 0.0f;
     uint32_t dropped_frames_ = 0;
     int valid_count_ = 0;
+
+    float angle_history_[kAngleHistorySize] = {0};
+    int angle_history_count_ = 0;
+    int angle_history_index_ = 0;
+    TickType_t last_lock_ticks_ = 0;
+    bool lock_initialized_ = false;
+    std::atomic<float> locked_angle_{0.0f};
+
     std::atomic<bool> voice_active_{false};
     std::atomic<bool> reset_window_{false};
 };
@@ -69,6 +79,8 @@ public:
                       gpio_num_t mic_ws, gpio_num_t mic_din, int mic_distance_mm,
                       float left_gain);
     ~DualMicAudioCodec() override;
+
+    float GetLockedAngle() const { return doa_.GetLockedAngle(); }
 
 protected:
     int Write(const int16_t* data, int samples) override;

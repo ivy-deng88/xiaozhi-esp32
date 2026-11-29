@@ -84,20 +84,29 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 #define DUAL_MIC_DISTANCE_MM 55
 ```
 
-`DUAL_MIC_DISTANCE_MM` 要改成两只麦实际中心间距。固件按互相关估计到达时间差，
-再换算成角度并限频打印到 monitor。
+`DUAL_MIC_DISTANCE_MM` 要改成两只麦实际中心间距。底层 I2S 仍按立体声读取两只 INMP441，
+但上层 ASR 保持已验证可靠的**单声道**路径；立体声数据只在 codec 内部供 DOA 使用。
 
 DOA 只在 AFE 的 VAD 判定“有人说话”时计算和打印。静音、风扇、音乐等非语音状态不会刷角度日志；
-同时要求左右声道都有足够电平、电平比不超过 6 倍，并连续多次有效才更新角度。
+同时要求左右声道都有足够电平、电平比不超过 `2.5` 倍，并连续多次有效才更新角度。
+
+输出角度给后续舵机前会经过目标锁定：
+
+- 取最近 7 次有效角度的中位数，去掉单帧异常值；
+- 小于 `5°` 的变化不更新；
+- 最大跟随速度 `20°/s`；
+- 无效期间保持上一次目标，不回中、不追噪声。
+
+日志中的 `DOA angle` 是**锁定后的目标角度**，`raw` 是当前帧瞬时值：
 
 ```text
 DualMicAudio: DOA worker ready: rate=16000 dist=55mm max_lag=4
-DualMicAudio: DOA angle=12.3 deg delay=0.55 conf=0.71 ratio=1.4 dist=55mm (+right)
-DualMicAudio: DOA suppressed conf=0.08 rms=18133/1 ratio=18133.0 dist=55mm
+DualMicAudio: DOA angle=12.3 deg raw=18.9 delay=0.55 conf=0.71 ratio=1.4 dist=55mm (+right)
+DualMicAudio: DOA suppressed hold=12.3 conf=0.08 rms=18133/1 ratio=18133.0 dist=55mm
 ```
 
 `+` 表示声源在右侧，`-` 表示左侧；当前固件正数不显示 `+`，所以 `12.3` 就是 `+12.3°`。
-`conf` 太低、某一路接近静音、或左右电平差太大时，会打印 `DOA suppressed` 而不更新角度。
+`conf` 太低、某一路接近静音、或左右电平差太大时，会打印 `DOA suppressed` 并保持上次目标。
 
 ### C 板 3.3V / GND 供电（先只接眼睛时）
 
