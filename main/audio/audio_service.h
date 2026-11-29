@@ -133,6 +133,8 @@ public:
         return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING;
     }
     bool IsAfeWakeWord();
+    size_t GetSendQueueSize();
+    uint32_t GetSentPacketCount() const { return sent_packet_count_; }
 
     void EnableWakeWordDetection(bool enable);
     void ReleaseWakeWordResources();
@@ -170,6 +172,7 @@ private:
     int decoder_duration_ms_ = OPUS_FRAME_DURATION_MS;
     int decoder_frame_size_ = 0;
     DebugStatistics debug_statistics_;
+    std::atomic<uint32_t> sent_packet_count_{0};
     int64_t last_encode_drop_log_time_ = 0;
     srmodel_list_t* models_list_ = nullptr;
 

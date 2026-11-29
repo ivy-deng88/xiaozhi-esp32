@@ -33,6 +33,8 @@ public:
     virtual void SetInputGain(float gain);
     virtual void EnableInput(bool enable);
     virtual void EnableOutput(bool enable);
+    // Optional hook for codecs with on-device DSP: true while AFE VAD reports speech.
+    virtual void SetVoiceActivity(bool active);
 
     virtual void OutputData(std::vector<int16_t>& data);
     virtual bool InputData(std::vector<int16_t>& data);

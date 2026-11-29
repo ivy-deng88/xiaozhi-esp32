@@ -7,6 +7,7 @@
 #include "composite_display.h"
 #include "config.h"
 #include "dual_eye_display.h"
+#include "dual_mic_audio_codec.h"
 #include "led/single_led.h"
 #include "mcp_server.h"
 #include "settings.h"
@@ -286,13 +287,23 @@ public:
     }
 
     virtual AudioCodec* GetAudioCodec() override {
-        // Simplex: separate I2S controllers for microphone and speaker, which
-        // matches the bread-compact-wifi pinout this board follows.
+#if DUAL_MIC_ENABLED
+        // Two INMP441 mics share SCK/WS/SD and are selected by their L/R pins.
+        // ASR keeps the proven mono path; a low-priority worker uses the raw
+        // stereo pair internally to print the bearing without blocking audio.
+        static DualMicAudioCodec audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+                                             AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK,
+                                             AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK,
+                                             AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN,
+                                             DUAL_MIC_DISTANCE_MM, DUAL_MIC_LEFT_GAIN);
+        return &audio_codec;
+#else
         static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
                                                AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK,
                                                AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK,
                                                AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
         return &audio_codec;
+#endif
     }
 
     virtual Display* GetDisplay() override { return display_; }

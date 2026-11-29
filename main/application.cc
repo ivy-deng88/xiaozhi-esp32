@@ -264,6 +264,11 @@ void Application::Run() {
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                    ++audio_send_fail_count_;
+                    if (audio_send_fail_count_ == 1 || audio_send_fail_count_ % 10 == 0) {
+                        ESP_LOGE(TAG, "SendAudio failed (count=%u), dropping queued packets",
+                                 audio_send_fail_count_);
+                    }
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
                     // turn deadlocks the whole audio input pipeline, as no new
@@ -299,6 +304,14 @@ void Application::Run() {
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
+
+            if (clock_ticks_ % 2 == 0 && GetDeviceState() == kDeviceStateListening) {
+                ESP_LOGI(TAG, "Audio diag: proc=%d vad=%d send_q=%u sent=%u send_fail=%u",
+                         audio_service_.IsAudioProcessorRunning(), audio_service_.IsVoiceDetected(),
+                         (unsigned)audio_service_.GetSendQueueSize(),
+                         (unsigned)audio_service_.GetSentPacketCount(),
+                         (unsigned)audio_send_fail_count_);
+            }
 
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
@@ -621,6 +634,9 @@ void Application::InitializeProtocol() {
         if (!cJSON_IsString(type)) {
             ESP_LOGW(TAG, "Incoming JSON message has no type");
             return;
+        }
+        if (strcmp(type->valuestring, "tts") != 0 && strcmp(type->valuestring, "llm") != 0) {
+            ESP_LOGI(TAG, "Incoming JSON type: %s", type->valuestring);
         }
         if (strcmp(type->valuestring, "notify") == 0) {
             auto audio_url = cJSON_GetObjectItem(root, "audio_url");
@@ -1179,9 +1195,11 @@ void Application::StartListeningAudio() {
     // Runs in the main loop, either directly from HandleStateChangedEvent or
     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
     if (GetDeviceState() != kDeviceStateListening) {
+        ESP_LOGW(TAG, "StartListeningAudio skipped: state is not listening");
         return;
     }
 
+    ESP_LOGI(TAG, "StartListeningAudio: enable voice processing");
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);

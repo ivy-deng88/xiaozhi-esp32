@@ -1,0 +1,389 @@
+#include "dual_mic_audio_codec.h"
+
+#include <esp_log.h>
+#include <esp_timer.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#define TAG "DualMicAudio"
+
+namespace {
+constexpr float kSpeedOfSound = 343.0f;
+constexpr float kPi = 3.14159265f;
+constexpr float kRadToDeg = 180.0f / kPi;
+constexpr float kMinConfidence = 0.35f;
+constexpr float kMinRms = 40.0f;
+constexpr float kMaxRmsRatio = 6.0f;
+constexpr int kMinValidRuns = 3;
+constexpr int kLogIntervalMs = 500;
+}  // namespace
+
+void DualMicDoaProcessor::Init(int sample_rate, int mic_distance_mm) {
+    sample_rate_ = sample_rate;
+    mic_distance_mm_ = std::max(10, std::min(500, mic_distance_mm));
+    const float distance_m = mic_distance_mm_ / 1000.0f;
+    const float max_delay = distance_m / kSpeedOfSound * sample_rate_;
+    max_lag_ = static_cast<int>(ceilf(max_delay)) + 1;
+    max_lag_ = std::max(2, std::min(kMaxLag, max_lag_));
+
+    queue_ = xQueueCreate(kQueueLength, sizeof(Frame));
+    if (queue_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create DOA queue");
+        return;
+    }
+    xTaskCreatePinnedToCore(TaskEntry, "doa_worker", 4096, this, 2, &task_, 1);
+    ESP_LOGI(TAG, "DOA worker ready: rate=%d dist=%dmm max_lag=%d", sample_rate_,
+             mic_distance_mm_, max_lag_);
+}
+
+void DualMicDoaProcessor::Deinit() {
+    if (task_ != nullptr) {
+        vTaskDelete(task_);
+        task_ = nullptr;
+    }
+    if (queue_ != nullptr) {
+        vQueueDelete(queue_);
+        queue_ = nullptr;
+    }
+}
+
+void DualMicDoaProcessor::SetVoiceActive(bool active) {
+    const bool was_active = voice_active_.exchange(active);
+    if (active && !was_active) {
+        reset_window_.store(true);
+    }
+    if (!active) {
+        valid_count_ = 0;
+    }
+}
+
+void DualMicDoaProcessor::Feed(const int16_t* interleaved, int slots) {
+    if (queue_ == nullptr || interleaved == nullptr) {
+        return;
+    }
+    const int frames = slots / 2;
+    if (frames <= 0 || frames > kFramesPerFeed) {
+        return;
+    }
+
+    Frame frame;
+    frame.frames = frames;
+    for (int i = 0; i < frames; ++i) {
+        frame.left[i] = interleaved[i * 2];
+        frame.right[i] = interleaved[i * 2 + 1];
+    }
+    if (xQueueSend(queue_, &frame, 0) != pdTRUE) {
+        ++dropped_frames_;
+    }
+}
+
+void DualMicDoaProcessor::TaskEntry(void* arg) {
+    static_cast<DualMicDoaProcessor*>(arg)->Task();
+}
+
+void DualMicDoaProcessor::Task() {
+    Frame frame;
+    for (;;) {
+        if (xQueueReceive(queue_, &frame, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        if (reset_window_.exchange(false)) {
+            window_count_ = 0;
+            process_counter_ = 0;
+            valid_count_ = 0;
+        }
+        if (!voice_active_.load()) {
+            // Keep draining the queue, but never compute/log DOA outside speech.
+            continue;
+        }
+
+        if (window_count_ + frame.frames > kWindowFrames) {
+            const int keep = kWindowFrames - frame.frames;
+            memmove(left_window_, left_window_ + (kWindowFrames - keep),
+                    keep * sizeof(int16_t));
+            memmove(right_window_, right_window_ + (kWindowFrames - keep),
+                    keep * sizeof(int16_t));
+            window_count_ = keep;
+        }
+        memcpy(left_window_ + window_count_, frame.left, frame.frames * sizeof(int16_t));
+        memcpy(right_window_ + window_count_, frame.right, frame.frames * sizeof(int16_t));
+        window_count_ += frame.frames;
+
+        if (window_count_ < kWindowFrames) {
+            continue;
+        }
+        if ((++process_counter_ % 4) != 0) {
+            continue;
+        }
+        Compute();
+    }
+}
+
+void DualMicDoaProcessor::Compute() {
+    const int w = window_count_;
+    float mean_l = 0.0f;
+    float mean_r = 0.0f;
+    for (int i = 0; i < w; ++i) {
+        mean_l += left_window_[i];
+        mean_r += right_window_[i];
+    }
+    mean_l /= w;
+    mean_r /= w;
+
+    float corr[2 * kMaxLag + 1];
+    int index = 0;
+    float left_energy = 0.0f;
+    float right_energy = 0.0f;
+    for (int i = 0; i < w; ++i) {
+        const float l = left_window_[i] - mean_l;
+        const float r = right_window_[i] - mean_r;
+        left_energy += l * l;
+        right_energy += r * r;
+    }
+
+    for (int lag = -max_lag_; lag <= max_lag_; ++lag, ++index) {
+        const int start = lag >= 0 ? 0 : -lag;
+        const int end = lag >= 0 ? w - lag : w;
+        float sum = 0.0f;
+        float el = 0.0f;
+        float er = 0.0f;
+        for (int i = start; i < end; ++i) {
+            const float l = left_window_[i] - mean_l;
+            const float r = right_window_[i + lag] - mean_r;
+            sum += l * r;
+            el += l * l;
+            er += r * r;
+        }
+        corr[index] = sum / sqrtf(el * er + 1e-6f);
+    }
+
+    int best_index = 0;
+    for (int i = 1; i <= 2 * max_lag_; ++i) {
+        if (corr[i] > corr[best_index]) {
+            best_index = i;
+        }
+    }
+
+    float delay = static_cast<float>(best_index - max_lag_);
+    if (best_index > 0 && best_index < 2 * max_lag_) {
+        const float y1 = corr[best_index - 1];
+        const float y2 = corr[best_index];
+        const float y3 = corr[best_index + 1];
+        const float denom = y1 - 2.0f * y2 + y3;
+        if (fabsf(denom) > 1e-6f) {
+            delay += 0.5f * (y1 - y3) / denom;
+        }
+    }
+
+    const float confidence = corr[best_index];
+    const float rms_l = sqrtf(left_energy / w);
+    const float rms_r = sqrtf(right_energy / w);
+    const float rms_lo = std::min(rms_l, rms_r);
+    const float rms_hi = std::max(rms_l, rms_r);
+    const float rms_ratio = rms_hi / std::max(rms_lo, 1.0f);
+    const bool sample_valid = voice_active_.load() && confidence > kMinConfidence &&
+                              rms_l > kMinRms && rms_r > kMinRms && rms_ratio < kMaxRmsRatio;
+
+    if (sample_valid) {
+        ++valid_count_;
+    } else {
+        valid_count_ = 0;
+    }
+    const bool accepted = valid_count_ >= kMinValidRuns;
+
+    // corr(lag) = sum L[n] * R[n + lag]. A source on the right reaches R
+    // first, so L is delayed and the correlation peak appears at a negative
+    // lag. Negate it to keep the published convention: positive = right.
+    const float max_delay_samples =
+        (mic_distance_mm_ / 1000.0f) / kSpeedOfSound * static_cast<float>(sample_rate_);
+    const float signed_delay = -delay;
+    const float usable_delay =
+        std::max(-max_delay_samples, std::min(max_delay_samples, signed_delay));
+
+    if (accepted) {
+        const float sin_theta = usable_delay / max_delay_samples;
+        const float angle = asinf(sin_theta) * kRadToDeg;
+        smoothed_angle_ += (angle - smoothed_angle_) * 0.35f;
+    }
+
+    const TickType_t now = xTaskGetTickCount();
+    if (now - last_log_ticks_ < pdMS_TO_TICKS(kLogIntervalMs)) {
+        return;
+    }
+    last_log_ticks_ = now;
+    if (accepted) {
+        ESP_LOGI(TAG,
+                 "DOA angle=%.1f deg delay=%.2f conf=%.2f ratio=%.1f dist=%dmm (+right)",
+                 smoothed_angle_, usable_delay, confidence, rms_ratio, mic_distance_mm_);
+    } else {
+        ESP_LOGI(TAG, "DOA suppressed conf=%.2f rms=%.0f/%.0f ratio=%.1f dist=%dmm", confidence,
+                 rms_l, rms_r, rms_ratio, mic_distance_mm_);
+    }
+}
+
+DualMicAudioCodec::DualMicAudioCodec(int input_sample_rate, int output_sample_rate,
+                                     gpio_num_t spk_bclk, gpio_num_t spk_ws,
+                                     gpio_num_t spk_dout, gpio_num_t mic_sck,
+                                     gpio_num_t mic_ws, gpio_num_t mic_din,
+                                     int mic_distance_mm, float left_gain) {
+    duplex_ = false;
+    left_gain_ = std::max(0.5f, std::min(8.0f, left_gain));
+    input_sample_rate_ = input_sample_rate;
+    output_sample_rate_ = output_sample_rate;
+    // Keep the proven mono ASR path; DOA uses the raw stereo pair internally.
+    input_channels_ = 1;
+    output_channels_ = 1;
+    input_reference_ = false;
+
+    i2s_chan_config_t chan_cfg = {
+        .id = XIAOZHI_I2S_PORT(0),
+        .role = I2S_ROLE_MASTER,
+        .dma_desc_num = AUDIO_CODEC_DMA_DESC_NUM,
+        .dma_frame_num = AUDIO_CODEC_DMA_FRAME_NUM,
+        .auto_clear_after_cb = true,
+        .auto_clear_before_cb = false,
+        .intr_priority = 0,
+    };
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle_, nullptr));
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = {
+            .sample_rate_hz = (uint32_t)output_sample_rate_,
+            .clk_src = I2S_CLK_SRC_DEFAULT,
+#if SOC_I2S_HW_VERSION_2
+            .ext_clk_freq_hz = 0,
+#endif
+            .mclk_multiple = I2S_MCLK_MULTIPLE_256,
+        },
+        .slot_cfg = {
+            .data_bit_width = I2S_DATA_BIT_WIDTH_32BIT,
+            .slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO,
+            .slot_mode = I2S_SLOT_MODE_MONO,
+            .slot_mask = I2S_STD_SLOT_LEFT,
+            .ws_width = I2S_DATA_BIT_WIDTH_32BIT,
+            .ws_pol = false,
+            .bit_shift = true,
+#if SOC_I2S_HW_VERSION_2
+            .left_align = true,
+            .big_endian = false,
+            .bit_order_lsb = false
+#endif
+        },
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = spk_bclk,
+            .ws = spk_ws,
+            .dout = spk_dout,
+            .din = I2S_GPIO_UNUSED,
+            .invert_flags = {.mclk_inv = false, .bclk_inv = false, .ws_inv = false},
+        },
+    };
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
+
+    chan_cfg.id = XIAOZHI_I2S_PORT(1);
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, nullptr, &rx_handle_));
+    std_cfg.clk_cfg.sample_rate_hz = (uint32_t)input_sample_rate_;
+    std_cfg.slot_cfg.slot_mode = I2S_SLOT_MODE_STEREO;
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+    std_cfg.gpio_cfg.bclk = mic_sck;
+    std_cfg.gpio_cfg.ws = mic_ws;
+    std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.din = mic_din;
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
+
+    doa_.Init(input_sample_rate_, mic_distance_mm);
+    ESP_LOGI(TAG,
+             "Dual-mic codec ready (mono ASR + stereo DOA, L/R on GPIO%d, left_gain=%.1f)",
+             (int)mic_din, left_gain_);
+}
+
+DualMicAudioCodec::~DualMicAudioCodec() {
+    doa_.Deinit();
+    if (rx_handle_ != nullptr) {
+        i2s_channel_disable(rx_handle_);
+    }
+    if (tx_handle_ != nullptr) {
+        i2s_channel_disable(tx_handle_);
+    }
+}
+
+int DualMicAudioCodec::Write(const int16_t* data, int samples) {
+    std::vector<int32_t> buffer(samples);
+    const int32_t volume_factor =
+        (int32_t)(pow((double)output_volume_ / 100.0, 2) * 65536.0);
+    for (int i = 0; i < samples; ++i) {
+        const int64_t value = (int64_t)data[i] * volume_factor;
+        buffer[i] = value > INT32_MAX ? INT32_MAX : (value < INT32_MIN ? INT32_MIN : (int32_t)value);
+    }
+    size_t bytes_written;
+    ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t),
+                                      &bytes_written, portMAX_DELAY));
+    return bytes_written / sizeof(int32_t);
+}
+
+int DualMicAudioCodec::Read(int16_t* dest, int samples) {
+    constexpr uint32_t kReadTimeoutMs = 200;
+    if (dest == nullptr || samples <= 0 || samples > kMaxFrames) {
+        return 0;
+    }
+
+    // The hardware I2S RX is always stereo. The upper layer asks for mono
+    // frames, so read two slots per requested frame and keep the stereo pair
+    // only for the DOA worker.
+    const int read_slots = samples * 2;
+    size_t bytes_read;
+    if (i2s_channel_read(rx_handle_, read_buffer_, read_slots * sizeof(int32_t), &bytes_read,
+                         kReadTimeoutMs) != ESP_OK) {
+        return 0;
+    }
+
+    const int got_slots = bytes_read / sizeof(int32_t);
+    const int frames = got_slots / 2;
+    auto clamp_i16 = [](float value) -> int16_t {
+        return value > INT16_MAX ? INT16_MAX : (value < -INT16_MAX ? -INT16_MAX : (int16_t)value);
+    };
+
+    for (int i = 0; i < frames; ++i) {
+        const float left = static_cast<float>(read_buffer_[i * 2] >> 12) * left_gain_;
+        const float right = static_cast<float>(read_buffer_[i * 2 + 1] >> 12);
+        doa_buffer_[i * 2] = clamp_i16(left);
+        doa_buffer_[i * 2 + 1] = clamp_i16(right);
+        dest[i] = doa_buffer_[i * 2];
+    }
+    doa_.Feed(doa_buffer_, frames * 2);
+    return frames;
+}
+
+void DualMicAudioCodec::EnableInput(bool enable) {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    if (enable == input_enabled_) {
+        return;
+    }
+    if (enable) {
+        ESP_ERROR_CHECK(i2s_channel_enable(rx_handle_));
+    } else {
+        ESP_ERROR_CHECK(i2s_channel_disable(rx_handle_));
+    }
+    AudioCodec::EnableInput(enable);
+}
+
+void DualMicAudioCodec::EnableOutput(bool enable) {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    if (enable == output_enabled_) {
+        return;
+    }
+    if (enable) {
+        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+    } else {
+        ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+    }
+    AudioCodec::EnableOutput(enable);
+}
+
+void DualMicAudioCodec::SetVoiceActivity(bool active) {
+    doa_.SetVoiceActive(active);
+}

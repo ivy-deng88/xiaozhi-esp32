@@ -21,6 +21,18 @@
 #define AUDIO_INPUT_SAMPLE_RATE 16000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000
 
+// Two INMP441 microphones share SCK/WS/SD. Their L/R pins are strapped to
+// GND and 3V3 respectively so they occupy the I2S left/right slots.
+// Set DUAL_MIC_ENABLED to 0 to fall back to the original single microphone.
+// DUAL_MIC_DISTANCE_MM is the measured centre-to-centre spacing between the
+// two INMP441 pickup holes (currently about 55 mm on this breadboard).
+#define DUAL_MIC_ENABLED 1
+#define DUAL_MIC_DISTANCE_MM 55
+
+// The A-board (left channel) INMP441 is currently much quieter than the
+// B-board mic. This gain is applied only to the left channel before AFE/DOA.
+#define DUAL_MIC_LEFT_GAIN 3.0f
+
 #define AUDIO_I2S_MIC_GPIO_WS GPIO_NUM_4
 #define AUDIO_I2S_MIC_GPIO_SCK GPIO_NUM_5
 #define AUDIO_I2S_MIC_GPIO_DIN GPIO_NUM_6

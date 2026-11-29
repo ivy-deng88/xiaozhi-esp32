@@ -25,16 +25,13 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 | 0 | BOOT 按键 | 板载；启动时按下进配网，运行中按下切对话 |
 | 48 | 板载 WS2812 | 状态灯 |
 | 41 / 42 | OLED SDA / SCL | 400 kHz，沿用官方 bread-compact-wifi 接线 |
-| 11 | 双屏 MOSI | SPI2 |
-| 12 | 双屏 SCLK | SPI2 |
-| 13 | 双屏 DC | 共用 |
-| 10 | 双屏 RST | 共用，代码手动复位一次 |
-| 14 / 21 | 左眼 CS / 右眼 CS | 共用总线靠 CS 区分 |
+| 21 / 47 / 38 / 40 | 双屏 SCLK / MOSI / DC / RST | SPI2，右侧排针 |
+| 13 / 14 | 左眼 CS / 右眼 CS | 左侧排针 |
 | 17 | 空闲 | 7 针圆屏没有 BLK，背光在模块内部常亮 |
-| 4 / 5 / 6 | 麦克风 WS / SCK / SD | 双麦时两只 SD 并联到 6 |
+| 4 / 5 / 6 | 双麦 WS / SCK / SD | 两只 INMP441 共用，SD 并联到 6 |
 | 15 / 16 / 7 | 功放 BCLK / LRCK / DIN | 与麦克风独立时钟 |
-| 47 | CHAT 按键 | 按住说话 |
-| 40 / 39 | 音量 + / − | 短按 ±10，长按到 100 / 0 |
+| 47 / 40 / 39 | 原 CHAT / VOL+ / VOL− | 当前均为 NC，未接线 |
+| 0 | BOOT | 配网 / 切对话 |
 | 18 | 舵机 PWM | 第四步启用 |
 
 > 板载占用已核对：19/20 是 USB，26–37 是 Flash/PSRAM，43/44 是日志串口，
@@ -66,6 +63,41 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 两个 CS 现在改走左排针 GPIO13 / GPIO14，右排针的 GPIO39 / GPIO1 不再用于眼睛。
 如果以后要改回左侧布局，把 `EYE_USE_RIGHT_HEADER` 设为 `0`，引脚会恢复为
 `SCLK=12 / MOSI=11 / DC=13 / RST=10 / 左CS=14 / 右CS=21`。
+
+### 双麦接法与声源定位（第四步当前阶段）
+
+两只 INMP441 共用 `SCK=GPIO5`、`WS=GPIO4` 和 `SD=GPIO6`，不增加新的 GPIO；
+靠 `L/R` 引脚区分左右声道：
+
+| INMP441 | VDD | GND | L/R | SCK | WS | SD |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 麦 A（左声道） | 3.3V | GND | **GND** | GPIO5 | GPIO4 | GPIO6 |
+| 麦 B（右声道） | 3.3V | GND | **3.3V** | GPIO5 | GPIO4 | GPIO6 |
+
+> 两只麦的 `SD` 是并联到同一根 GPIO6 的；`L/R` 一个接 GND、一个接 3.3V。
+> 不要把两只麦都接成左声道，否则拿不到左右时间差。
+
+`config.h` 里：
+
+```c
+#define DUAL_MIC_ENABLED 1
+#define DUAL_MIC_DISTANCE_MM 55
+```
+
+`DUAL_MIC_DISTANCE_MM` 要改成两只麦实际中心间距。固件按互相关估计到达时间差，
+再换算成角度并限频打印到 monitor。
+
+DOA 只在 AFE 的 VAD 判定“有人说话”时计算和打印。静音、风扇、音乐等非语音状态不会刷角度日志；
+同时要求左右声道都有足够电平、电平比不超过 6 倍，并连续多次有效才更新角度。
+
+```text
+DualMicAudio: DOA worker ready: rate=16000 dist=55mm max_lag=4
+DualMicAudio: DOA angle=12.3 deg delay=0.55 conf=0.71 ratio=1.4 dist=55mm (+right)
+DualMicAudio: DOA suppressed conf=0.08 rms=18133/1 ratio=18133.0 dist=55mm
+```
+
+`+` 表示声源在右侧，`-` 表示左侧；当前固件正数不显示 `+`，所以 `12.3` 就是 `+12.3°`。
+`conf` 太低、某一路接近静音、或左右电平差太大时，会打印 `DOA suppressed` 而不更新角度。
 
 ### C 板 3.3V / GND 供电（先只接眼睛时）
 
@@ -133,6 +165,13 @@ configured with '.../bin/python3'. Run 'idf.py fullclean' to start again.
 ```
 
 用脚本就不会再遇到这个问题。
+
+只查看 monitor、不编译也不烧录：
+
+```bash
+./main/boards/my-s3-diy/monitor.sh                 # 默认 /dev/ttyUSB0
+./main/boards/my-s3-diy/monitor.sh /dev/ttyACM0    # 指定串口
+```
 
 `/dev/ttyUSB0` 是板子右侧 FTDI 串口；如果你的系统里不是这个编号，用
 `ls /dev/ttyUSB* /dev/ttyACM*` 查看。也可以直接刷合并镜像：
@@ -247,8 +286,8 @@ EyeCompositor: Eye expression -> happy(喜) (3000 ms)
 - 单屏一帧约 23 ms，双屏约 46 ms；当前单眼按 60 ms 周期运行（约 16 fps）。
   主要瓶颈是逐像素渲染 + SPI 传输，不是 OLED 字幕。
 - 眼睛渲染任务跑在 Core 1、优先级 1，和 LVGL 分时；音频和主程序在 Core 0。
-- 双麦方位角（DOA）和舵机是第四步的内容，本步只预留了
-  `DualEyeDisplay::SetGazeAngle(float)` 和 `SERVO_PWM_PIN`。
+- 双麦方位角（DOA）已实现并打印日志，但还没有接入眼睛或舵机；
+  `DualEyeDisplay::SetGazeAngle(float)` 和 `SERVO_PWM_PIN` 仍作为下一步接口保留。
 
 ## 调试
 

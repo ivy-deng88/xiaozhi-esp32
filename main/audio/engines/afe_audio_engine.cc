@@ -1,6 +1,8 @@
 #include "afe_audio_engine.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <string_view>
 #include <vector>
@@ -302,7 +304,12 @@ void AfeAudioEngine::EnableVoiceProcessing(bool enable) {
         xEventGroupSetBits(event_group_, kVoiceProcessingEnabled);
     } else {
         xEventGroupClearBits(event_group_, kVoiceProcessingEnabled);
-        is_speaking_ = false;
+        if (is_speaking_) {
+            is_speaking_ = false;
+            if (vad_state_change_callback_) {
+                vad_state_change_callback_(false);
+            }
+        }
     }
     UpdateActiveState();
 }
@@ -498,6 +505,20 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
     }
 
     size_t samples = result->data_size / sizeof(int16_t);
+
+    static TickType_t last_rms_log = 0;
+    const TickType_t now = xTaskGetTickCount();
+    if (now - last_rms_log >= pdMS_TO_TICKS(1000)) {
+        last_rms_log = now;
+        float sum = 0.0f;
+        for (size_t i = 0; i < samples; ++i) {
+            sum += static_cast<float>(result->data[i]) * result->data[i];
+        }
+        ESP_LOGI(TAG, "AFE voice out rms=%.0f vad=%d samples=%u",
+                 sqrtf(sum / std::max<size_t>(samples, 1)), (int)result->vad_state,
+                 (unsigned)samples);
+    }
+
     output_buffer_.insert(output_buffer_.end(), result->data, result->data + samples);
     while (output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
         if (output_buffer_.size() == static_cast<size_t>(frame_samples_)) {

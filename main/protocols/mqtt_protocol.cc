@@ -222,6 +222,7 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         if (udp_ == nullptr) {
+            ESP_LOGE(TAG, "SendAudio failed: UDP channel is null");
             return false;
         }
         if (aes_nonce_.size() != kAudioHeaderSize || packet->payload.size() > UINT16_MAX) {
@@ -251,7 +252,12 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     }
 
     // Send without holding channel_mutex_ (see above).
-    return udp->Send(encrypted) > 0;
+    const int sent = udp->Send(encrypted);
+    if (sent <= 0) {
+        ESP_LOGE(TAG, "UDP audio send failed: ret=%d", sent);
+        return false;
+    }
+    return true;
 }
 
 void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
