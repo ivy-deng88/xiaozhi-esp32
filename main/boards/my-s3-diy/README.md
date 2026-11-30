@@ -214,9 +214,12 @@ DualMicAudio: DOA suppressed reason=flat hold=12.3 med=14.0 raw=6.1 delay=0.19 c
 单点误差。**更好的办法是直接把 C 板转正**（让麦条法线正对你的座位），然后把
 `DOA_BEARING_OFFSET_DEG` 改回 `0` —— 这样打印出来的就是真实的方位角。
 
-DOA 只在**唤醒之后的聆听阶段**计算：唤醒词那一段音频不经过这套立体声通路，所以
-“说你好小智”的那一刻还没有角度，第一次回复结束、进入 listening 后开始刷
-`DOA angle=..`。等舵机接上后如果希望它在唤醒瞬间就转头，再改成常驻计算即可。
+DOA 的计算门控是 **AFE 的 VAD**（`AudioService::OnVadStateChange` →
+`AudioCodec::SetVoiceActivity`），不是设备状态机：只有 VAD 报“有人在说话”时才累积
+窗口、跑互相关。唤醒词本身由 WakeNet 单独识别，那句话期间 VAD 仍是 `vad=0`，
+所以“说你好小智”的那一刻还没有角度——第一帧 `DOA angle=..` 出现在唤醒之后的
+第一句真正的话里。想让它在唤醒瞬间就转头，需要把 DOA 改成常驻计算（VAD 空闲时
+也跑，只靠能量/`conf`/`prom` 门控），目前没有启用。
 
 ### 双屏供电会污染麦克风（已确认的坑）
 
