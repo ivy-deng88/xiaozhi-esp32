@@ -358,7 +358,7 @@ EyeCompositor: Eye expression -> happy(喜) (3000 ms)
 
 - 当前两只眼睛都已按正式布局启用（`EYE_RIGHT_ENABLED = 1`）；
 - 双麦 DOA 算出的方位角通过 `DualEyeDisplay::SetGazeAngle()` 驱动瞳孔；
-- 舵机（`SERVO_PWM_PIN = GPIO18`）跟随同一方位角；
+- 舵机（`SERVO_PWM_PIN = GPIO39`，右侧排针）跟随同一方位角；
 - 如需进一步调表情，只调 `eye_compositor.cc` 里 8 组 `ExpressionPose` 即可；
 - 按需移植 RoPet 的纹理皮肤（建议先只移植虹膜纹理）。
 

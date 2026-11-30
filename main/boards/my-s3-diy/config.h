@@ -165,8 +165,15 @@
 // The servo is parked so its horn points at the user at bearing 0 and follows
 // the bearing while the user speaks. Set SERVO_ENABLED to 1 once the SG90 is
 // wired to SERVO_PWM_PIN (signal only; servo VCC/GND from the 5V rail).
+//
+// SERVO_PWM_PIN is on the right-hand header (J3) because that side faces the
+// servo hanging under the C board. Of the pins left free there (GPIO1, GPIO2,
+// GPIO39), GPIO39 sits directly below GPIO40, which the eye RST already uses,
+// so the servo wire can follow the existing eye bundle down the right edge.
+// GPIO39 is also MTCK, but JTAG is already unusable here (GPIO41/42 carry the
+// OLED), and flashing/monitoring go over UART on 43/44.
 #define SERVO_ENABLED 0
-#define SERVO_PWM_PIN GPIO_NUM_18
+#define SERVO_PWM_PIN GPIO_NUM_39
 #define SERVO_CENTER_DEG 90.0f  // servo pulse angle when bearing == 0 (points at user)
 // 0.6, not 1.0: a 130 mm array sampled at 16 kHz only spans 6.06 samples, so
 // 1 sample == 9.5 deg and the bearing wobbles by +-5..10 deg even for a fixed
@@ -177,5 +184,9 @@
 #define SERVO_SIGN (+1.0f)  // flip to -1.0f if the horn pans the wrong way
 #define SERVO_MIN_DEG 20.0f  // keep a margin so the horn never hits its stops
 #define SERVO_MAX_DEG 160.0f
+
+#if SERVO_ENABLED && !EYE_USE_RIGHT_HEADER
+#error "SERVO_PWM_PIN (GPIO39) collides with VOLUME_DOWN_BUTTON_GPIO in the left-header layout"
+#endif
 
 #endif  // _BOARD_CONFIG_H_

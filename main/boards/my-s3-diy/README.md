@@ -32,7 +32,7 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 | 15 / 16 / 7 | 功放 BCLK / LRCK / DIN | 与麦克风独立时钟 |
 | 47 / 40 / 39 | 原 CHAT / VOL+ / VOL− | 当前均为 NC，未接线 |
 | 0 | BOOT | 配网 / 切对话 |
-| 18 | 舵机 PWM | 第四步启用 |
+| 39 | 舵机 PWM | 右排针；紧挨 GPIO40，线沿右边缘走 |
 
 > 板载占用已核对：19/20 是 USB，26–37 是 Flash/PSRAM，43/44 是日志串口，
 > 0/45/46 是 strapping。上表没有和它们冲突。
@@ -235,12 +235,13 @@ DOA 只在**唤醒之后的聆听阶段**计算：唤醒词那一段音频不经
 ### 舵机（SG90）：别用 1:1
 
 舵机默认关闭，接线后把 `config.h` 里 `SERVO_ENABLED` 改成 `1` 才启用。信号线只接
-GPIO18，VCC/GND 走 C 板下排橙轨 5V，**和屏、麦的电源完全分开**；橙轨的地必须和控制板
+GPIO39（右侧排针，紧挨眼睛 RST 的 GPIO40），VCC/GND 走 C 板下排橙轨 5V，
+**和屏、麦的电源完全分开**；橙轨的地必须和控制板
 GND 连起来（共地），否则 PWM 脉宽没有参考电平，舵机会乱抖。
 
 ```c
 #define SERVO_ENABLED 1                  // 接好舵机再改 1
-#define SERVO_PWM_PIN GPIO_NUM_18        // 只接信号线，供电走 C 板下排橙轨 5V
+#define SERVO_PWM_PIN GPIO_NUM_39        // 右排针；只接信号线，供电走 C 板下排橙轨 5V
 #define SERVO_CENTER_DEG 90.0f           // bearing=0 时的舵机脉宽角度 = 指向你
 #define SERVO_DEG_PER_BEARING 0.6f       // 别用 1.0，见下面的理由
 #define SERVO_SIGN (+1.0f)               // 转反了就改 -1.0f
