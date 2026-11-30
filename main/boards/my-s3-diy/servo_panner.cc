@@ -1,0 +1,80 @@
+#include "servo_panner.h"
+
+#include <esp_log.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+constexpr ledc_mode_t kMode = LEDC_LOW_SPEED_MODE;
+// Backlight uses LEDC_TIMER_0 / CHANNEL_0, so keep the servo on its own pair.
+constexpr ledc_timer_t kTimer = LEDC_TIMER_1;
+constexpr ledc_channel_t kChannel = LEDC_CHANNEL_1;
+constexpr ledc_timer_bit_t kResolution = LEDC_TIMER_14_BIT;
+constexpr uint32_t kFreqHz = 50;
+constexpr int kMinPulseUs = 500;
+constexpr int kMaxPulseUs = 2500;
+constexpr int kPeriodUs = 20000;
+constexpr int kDutyMax = (1 << 14) - 1;
+// Ignore sub-degree moves so the pan does not buzz while the bearing is stable.
+constexpr float kMinStepDeg = 1.5f;
+}  // namespace
+
+ServoPanner::ServoPanner(gpio_num_t pin, float center_deg, float deg_per_bearing, float sign,
+                         float min_deg, float max_deg)
+    : pin_(pin),
+      center_deg_(center_deg),
+      deg_per_bearing_(deg_per_bearing),
+      sign_(sign),
+      min_deg_(min_deg),
+      max_deg_(max_deg) {
+    ledc_timer_config_t timer = {};
+    timer.speed_mode = kMode;
+    timer.duty_resolution = kResolution;
+    timer.timer_num = kTimer;
+    timer.freq_hz = kFreqHz;
+    timer.clk_cfg = LEDC_AUTO_CLK;
+    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+
+    ledc_channel_config_t channel = {};
+    channel.gpio_num = pin_;
+    channel.speed_mode = kMode;
+    channel.channel = kChannel;
+    channel.intr_type = LEDC_INTR_DISABLE;
+    channel.timer_sel = kTimer;
+    channel.duty = 0;
+    channel.hpoint = 0;
+    ESP_ERROR_CHECK(ledc_channel_config(&channel));
+
+    // Park at center so the horn points at the default user position.
+    SetAngle(center_deg_);
+    ESP_LOGI("Servo", "Pan servo ready on GPIO%d, center=%.0f", (int)pin_, center_deg_);
+}
+
+ServoPanner::~ServoPanner() { ledc_stop(kMode, kChannel, 0); }
+
+void ServoPanner::SetBearing(float bearing_deg) {
+    const float clamped = std::max(-90.0f, std::min(90.0f, bearing_deg));
+    SetAngle(center_deg_ + sign_ * deg_per_bearing_ * clamped);
+}
+
+void ServoPanner::SetAngle(float servo_deg) {
+    const float deg = std::max(min_deg_, std::min(max_deg_, servo_deg));
+    if (primed_ && fabsf(deg - angle_.load()) < kMinStepDeg) {
+        return;
+    }
+    primed_ = true;
+    angle_.store(deg);
+
+    const float span = 180.0f;
+    const int pulse_us =
+        kMinPulseUs + (int)lroundf((deg / span) * (kMaxPulseUs - kMinPulseUs));
+    WritePulse(pulse_us);
+}
+
+void ServoPanner::WritePulse(int pulse_us) {
+    const uint32_t duty =
+        (uint32_t)((int64_t)pulse_us * kDutyMax / kPeriodUs);
+    ledc_set_duty(kMode, kChannel, duty);
+    ledc_update_duty(kMode, kChannel);
+}

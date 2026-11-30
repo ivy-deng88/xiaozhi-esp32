@@ -29,9 +29,51 @@
 #define DUAL_MIC_ENABLED 1
 #define DUAL_MIC_DISTANCE_MM 130
 
-// The left-channel INMP441 is currently much quieter than the right one.
-// This gain is applied only to the left channel before AFE/DOA.
+// Gain applied only to the left channel of the DOA copy (the mono ASR path is
+// never scaled). The two INMP441 boards are not equally sensitive: with the
+// left channel at unity it reads ~2.7x quieter than the right one, so every
+// window tripped the L/R level-ratio gate and DOA stayed suppressed. 3.0 was
+// measured to balance the pair - verify with the "mic idle ac L=.. R=.." log
+// line and retune only if that ratio drifts away from ~1.0.
 #define DUAL_MIC_LEFT_GAIN 3.0f
+
+// Which stereo slot feeds the mono ASR / wake-word path:
+//   0 = left mic, 1 = right mic, 2 = average of both.
+// The left channel used to show intermittent full-scale noise, which turned
+// out to be the eye panels' 3.3V/GND feed injecting into the shared ground;
+// the mono path was routed to the right mic while that was being fixed. Set
+// back to 2 (average) once both microphones are verified clean.
+#define DUAL_MIC_MONO_CHANNEL 1
+
+// Bearing frame used by the logs, the DOA target lock and the pan servo.
+//
+// The two mics sit left/right, so the 0 deg axis is the line through the
+// robot's 12 AND 6 o'clock: a two-mic array cannot tell "in front" from
+// "behind" (both give the same number). The user sits at 6 o'clock, so the
+// bearing is already ~0 there - no 180 deg rotation is needed or even
+// meaningful, it would only fold every real angle into the back half.
+//
+// DOA_BEARING_SIGN mirrors left/right. Default +1 keeps the measured
+// convention (positive = source on the right-hand mic side), so old and new
+// logs stay comparable; set -1.0f if you would rather have the numbers match
+// the robot's own frame once it is declared to be facing you.
+//
+// DOA_BEARING_OFFSET_DEG rotates the zero so that the seat you call "straight
+// in front of me" reads 0. It calibrates the mic bar being mounted at an angle
+// relative to that seat. Measured 2026-11-30 with the user fixed at three
+// seats: left 0 deg, centre +31 deg, right +70 deg in the raw frame, so the
+// zero sits half way between the two extremes: -((0 + 70) / 2) = -35.
+// Calibration recipe: read med at the left and right extremes, then set this
+// to -(left + right) / 2 and re-check that the centre seat lands near 0.
+// Better still, rotate the C board so the bar is square to your seat and put
+// this back to 0 - then the numbers are true bearings.
+#define DOA_BEARING_OFFSET_DEG (-35.0f)
+#define DOA_BEARING_SIGN (+1.0f)
+
+// Debug: log the raw L/R mic RMS every ~3 s even when nobody is speaking, so
+// you can confirm the microphones carry signal before VAD/wake ever fires.
+// Set to 0 once the hardware is verified (otherwise it prints at idle forever).
+#define DUAL_MIC_LOG_IDLE_LEVEL 1
 
 // I2S mic pins moved to the lower left header, next to the C board.
 #define AUDIO_I2S_MIC_GPIO_WS GPIO_NUM_10
@@ -115,7 +157,25 @@
 // "self.eye.set_style" (the choice is stored in NVS).
 #define EYE_DEFAULT_STYLE "default"
 
-// Servo (step 4, not driven yet)
+// Pan servo (step 4). The two mics are mounted left/right, so a DOA bearing
+// of 0 deg is the line through the robot's front (12 o'clock) AND back
+// (6 o'clock). The user sits behind the robot (6 o'clock), so bearing 0
+// already points at the user; positive/negative pans toward either side.
+//
+// The servo is parked so its horn points at the user at bearing 0 and follows
+// the bearing while the user speaks. Set SERVO_ENABLED to 1 once the SG90 is
+// wired to SERVO_PWM_PIN (signal only; servo VCC/GND from the 5V rail).
+#define SERVO_ENABLED 0
 #define SERVO_PWM_PIN GPIO_NUM_18
+#define SERVO_CENTER_DEG 90.0f  // servo pulse angle when bearing == 0 (points at user)
+// 0.6, not 1.0: a 130 mm array sampled at 16 kHz only spans 6.06 samples, so
+// 1 sample == 9.5 deg and the bearing wobbles by +-5..10 deg even for a fixed
+// talker. Tracking 1:1 feeds that wobble straight to the horn; 0.6 keeps the
+// visible motion smooth and still covers +-55 deg of bearing with +-33 deg of
+// servo travel.
+#define SERVO_DEG_PER_BEARING 0.6f
+#define SERVO_SIGN (+1.0f)  // flip to -1.0f if the horn pans the wrong way
+#define SERVO_MIN_DEG 20.0f  // keep a margin so the horn never hits its stops
+#define SERVO_MAX_DEG 160.0f
 
 #endif  // _BOARD_CONFIG_H_

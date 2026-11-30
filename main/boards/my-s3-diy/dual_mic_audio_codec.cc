@@ -1,5 +1,7 @@
 #include "dual_mic_audio_codec.h"
 
+#include "config.h"
+
 #include <esp_log.h>
 #include <esp_timer.h>
 
@@ -19,6 +21,14 @@ constexpr float kMinRms = 40.0f;
 constexpr float kMaxRmsRatio = 2.5f;
 constexpr int kMinValidRuns = 5;
 constexpr int kLogIntervalMs = 500;
+// Distance the best peak must keep from any other local maximum. A talker in
+// a reverberant room produces several near-equal peaks; averaging those turns
+// the bearing into noise, so they are dropped instead of smoothed. The
+// exclusion covers the main lobe itself: at 0 deg the peak is flat-topped and
+// its own shoulders must not count as rivals, otherwise every broadside
+// measurement would be rejected as ambiguous.
+constexpr float kMinPeakProminence = 0.06f;
+constexpr int kPeakRivalDistance = 4;
 
 // Servo-facing target lock: reject outliers, then move slowly toward the
 // median of recent valid bearings. Invalid windows hold the previous target.
@@ -26,6 +36,21 @@ constexpr float kLockConfidence = 0.50f;
 constexpr float kLockMaxRatio = 2.0f;
 constexpr float kLockDeadbandDeg = 5.0f;
 constexpr float kLockSlewDegPerSec = 20.0f;
+// A silence gap longer than this starts a new utterance: drop the previous
+// target lock so a short phrase is not dragged toward the old bearing.
+constexpr int kUtteranceGapMs = 1000;
+
+// Maps the raw array angle (0 = broadside, positive = right-hand mic side)
+// into the published bearing frame described in config.h.
+inline float ToBearingFrame(float angle_deg) {
+    float bearing = DOA_BEARING_SIGN * angle_deg + DOA_BEARING_OFFSET_DEG;
+    if (bearing > 180.0f) {
+        bearing -= 360.0f;
+    } else if (bearing < -180.0f) {
+        bearing += 360.0f;
+    }
+    return bearing;
+}
 }  // namespace
 
 void DualMicDoaProcessor::Init(int sample_rate, int mic_distance_mm) {
@@ -58,18 +83,33 @@ void DualMicDoaProcessor::Deinit() {
 }
 
 void DualMicDoaProcessor::SetVoiceActive(bool active) {
+    const TickType_t now = xTaskGetTickCount();
     const bool was_active = voice_active_.exchange(active);
     if (active && !was_active) {
         reset_window_.store(true);
         angle_history_count_ = 0;
         angle_history_index_ = 0;
+        // Drop the previous utterance's centre estimate as well. Otherwise the
+        // log shows the old median (and the old smoothed value) for the first
+        // few hundred ms of a new phrase, which reads like a sudden jump to the
+        // previous seat and back.
+        median_angle_ = 0.0f;
+        smoothed_angle_ = 0.0f;
+        if (last_silence_ticks_ == 0 ||
+            (now - last_silence_ticks_) > pdMS_TO_TICKS(kUtteranceGapMs)) {
+            lock_initialized_ = false;
+        }
+    } else if (!active && was_active) {
+        // Remember when the silence began so the next speech onset can tell a
+        // brief pause inside one phrase from a genuinely new utterance.
+        last_silence_ticks_ = now;
     }
     if (!active) {
         valid_count_ = 0;
     }
 }
 
-void DualMicDoaProcessor::Feed(const int16_t* interleaved, int slots) {
+void DualMicDoaProcessor::Feed(const int32_t* interleaved, int slots) {
     if (queue_ == nullptr || interleaved == nullptr) {
         return;
     }
@@ -107,6 +147,35 @@ void DualMicDoaProcessor::Task() {
             last_lock_ticks_ = xTaskGetTickCount();
         }
         if (!voice_active_.load()) {
+#if DUAL_MIC_LOG_IDLE_LEVEL
+            // While idle, print the raw L/R mic level every ~3 s so a dead or
+            // mis-wired microphone is visible before VAD/wake ever fires.
+            const TickType_t now = xTaskGetTickCount();
+            if (now - last_idle_log_ticks_ >= pdMS_TO_TICKS(3000)) {
+                last_idle_log_ticks_ = now;
+                float mean_l = 0.0f;
+                float mean_r = 0.0f;
+                for (int i = 0; i < frame.frames; ++i) {
+                    mean_l += frame.left[i];
+                    mean_r += frame.right[i];
+                }
+                const float n = std::max(frame.frames, 1);
+                mean_l /= n;
+                mean_r /= n;
+                float ac_l = 0.0f;
+                float ac_r = 0.0f;
+                for (int i = 0; i < frame.frames; ++i) {
+                    const float l = (float)frame.left[i] - mean_l;
+                    const float r = (float)frame.right[i] - mean_r;
+                    ac_l += l * l;
+                    ac_r += r * r;
+                }
+                // AC (mean removed) is the real signal level; DC reveals a
+                // large offset that would otherwise inflate a plain RMS.
+                ESP_LOGI(TAG, "mic idle ac L=%.0f R=%.0f dc L=%.0f R=%.0f",
+                         sqrtf(ac_l / n), sqrtf(ac_r / n), mean_l, mean_r);
+            }
+#endif
             // Keep draining the queue, but never compute/log DOA outside speech.
             continue;
         }
@@ -114,13 +183,13 @@ void DualMicDoaProcessor::Task() {
         if (window_count_ + frame.frames > kWindowFrames) {
             const int keep = kWindowFrames - frame.frames;
             memmove(left_window_, left_window_ + (kWindowFrames - keep),
-                    keep * sizeof(int16_t));
+                    keep * sizeof(int32_t));
             memmove(right_window_, right_window_ + (kWindowFrames - keep),
-                    keep * sizeof(int16_t));
+                    keep * sizeof(int32_t));
             window_count_ = keep;
         }
-        memcpy(left_window_ + window_count_, frame.left, frame.frames * sizeof(int16_t));
-        memcpy(right_window_ + window_count_, frame.right, frame.frames * sizeof(int16_t));
+        memcpy(left_window_ + window_count_, frame.left, frame.frames * sizeof(int32_t));
+        memcpy(right_window_ + window_count_, frame.right, frame.frames * sizeof(int32_t));
         window_count_ += frame.frames;
 
         if (window_count_ < kWindowFrames) {
@@ -189,14 +258,39 @@ void DualMicDoaProcessor::Compute() {
         }
     }
 
+    const float max_delay_samples =
+        (mic_distance_mm_ / 1000.0f) / kSpeedOfSound * static_cast<float>(sample_rate_);
+
     const float confidence = corr[best_index];
     const float rms_l = sqrtf(left_energy / w);
     const float rms_r = sqrtf(right_energy / w);
     const float rms_lo = std::min(rms_l, rms_r);
     const float rms_hi = std::max(rms_l, rms_r);
     const float rms_ratio = rms_hi / std::max(rms_lo, 1.0f);
-    const bool sample_valid = voice_active_.load() && confidence > kMinConfidence &&
-                              rms_l > kMinRms && rms_r > kMinRms && rms_ratio < kMaxRmsRatio;
+    // A correlation peak pinned beyond the physical maximum delay is not a real
+    // bearing; reject it instead of feeding a bogus +-90 deg sample into the
+    // lock, even when its confidence is high.
+    const float integer_lag = static_cast<float>(best_index - max_lag_);
+    const bool out_of_range = fabsf(integer_lag) > max_delay_samples;
+
+    // Ambiguity check: the winner must beat every rival peak by a clear margin.
+    float rival = -1.0f;
+    for (int i = 0; i <= 2 * max_lag_; ++i) {
+        const bool outside_peak = i < best_index - kPeakRivalDistance ||
+                                  i > best_index + kPeakRivalDistance;
+        if (outside_peak && corr[i] > rival) {
+            rival = corr[i];
+        }
+    }
+    const bool ambiguous = (confidence - rival) < kMinPeakProminence;
+
+    const bool range_ok = !out_of_range;
+    const bool conf_ok = confidence > kMinConfidence;
+    const bool level_ok = rms_l > kMinRms && rms_r > kMinRms;
+    const bool ratio_ok = rms_ratio < kMaxRmsRatio;
+    const bool peak_ok = !ambiguous;
+    const bool sample_valid =
+        voice_active_.load() && range_ok && conf_ok && level_ok && ratio_ok && peak_ok;
 
     if (sample_valid) {
         ++valid_count_;
@@ -208,8 +302,6 @@ void DualMicDoaProcessor::Compute() {
     // corr(lag) = sum L[n] * R[n + lag]. A source on the right reaches R
     // first, so L is delayed and the correlation peak appears at a negative
     // lag. Negate it to keep the published convention: positive = right.
-    const float max_delay_samples =
-        (mic_distance_mm_ / 1000.0f) / kSpeedOfSound * static_cast<float>(sample_rate_);
     const float signed_delay = -delay;
     const float usable_delay =
         std::max(-max_delay_samples, std::min(max_delay_samples, signed_delay));
@@ -217,7 +309,7 @@ void DualMicDoaProcessor::Compute() {
     float angle = smoothed_angle_;
     if (accepted) {
         const float sin_theta = usable_delay / max_delay_samples;
-        angle = asinf(sin_theta) * kRadToDeg;
+        angle = ToBearingFrame(asinf(sin_theta) * kRadToDeg);
         smoothed_angle_ += (angle - smoothed_angle_) * 0.35f;
 
         if (confidence > kLockConfidence && rms_ratio < kLockMaxRatio) {
@@ -230,6 +322,16 @@ void DualMicDoaProcessor::Compute() {
     }
 
     const TickType_t now = xTaskGetTickCount();
+
+    // Running median of the accepted angles seen so far in this utterance, so
+    // the log shows a usable centre value even before 7 samples accumulate.
+    if (angle_history_count_ > 0) {
+        float med_buf[kAngleHistorySize];
+        const int n = angle_history_count_;
+        memcpy(med_buf, angle_history_, n * sizeof(float));
+        std::nth_element(med_buf, med_buf + n / 2, med_buf + n);
+        median_angle_ = med_buf[n / 2];
+    }
 
     // Target lock: median of recent valid angles removes single-frame
     // outliers, then a deadband and slew limit keep a future servo from
@@ -268,11 +370,24 @@ void DualMicDoaProcessor::Compute() {
     const float locked = locked_angle_.load();
     if (accepted) {
         ESP_LOGI(TAG,
-                 "DOA angle=%.1f deg raw=%.1f delay=%.2f conf=%.2f ratio=%.1f dist=%dmm (+right)",
-                 locked, angle, usable_delay, confidence, rms_ratio, mic_distance_mm_);
+                 "DOA angle=%.1f med=%.1f raw=%.1f delay=%.2f conf=%.2f prom=%.2f ratio=%.1f "
+                 "dist=%dmm (+right)",
+                 locked, median_angle_, angle, usable_delay, confidence,
+                 confidence - rival, rms_ratio,
+                 mic_distance_mm_);
     } else {
-        ESP_LOGI(TAG, "DOA suppressed hold=%.1f conf=%.2f rms=%.0f/%.0f ratio=%.1f dist=%dmm",
-                 locked, confidence, rms_l, rms_r, rms_ratio, mic_distance_mm_);
+        const char* reason = !voice_active_.load() ? "idle"
+                             : !range_ok        ? "range"
+                             : !conf_ok         ? "conf"
+                             : !peak_ok         ? "flat"
+                             : !level_ok        ? "rms"
+                             : !ratio_ok        ? "ratio"
+                                                : "streak";
+        ESP_LOGI(TAG,
+                 "DOA suppressed reason=%s hold=%.1f med=%.1f raw=%.1f delay=%.2f conf=%.2f "
+                 "prom=%.2f rms=%.0f/%.0f ratio=%.1f dist=%dmm",
+                 reason, locked, median_angle_, angle, usable_delay, confidence,
+                 confidence - rival, rms_l, rms_r, rms_ratio, mic_distance_mm_);
     }
 }
 
@@ -346,6 +461,8 @@ DualMicAudioCodec::DualMicAudioCodec(int input_sample_rate, int output_sample_ra
     std_cfg.gpio_cfg.din = mic_din;
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
 
+    doa_band_left_.Init(static_cast<float>(input_sample_rate_));
+    doa_band_right_.Init(static_cast<float>(input_sample_rate_));
     doa_.Init(input_sample_rate_, mic_distance_mm);
     ESP_LOGI(TAG,
              "Dual-mic codec ready (mono ASR + stereo DOA, L/R on GPIO%d, left_gain=%.1f)",
@@ -399,11 +516,22 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
     };
 
     for (int i = 0; i < frames; ++i) {
-        const float left = static_cast<float>(read_buffer_[i * 2] >> 12) * left_gain_;
-        const float right = static_cast<float>(read_buffer_[i * 2 + 1] >> 12);
-        doa_buffer_[i * 2] = clamp_i16(left);
-        doa_buffer_[i * 2 + 1] = clamp_i16(right);
-        dest[i] = doa_buffer_[i * 2];
+        // 24-bit INMP441 samples are left-aligned in the 32-bit slot; >> 12
+        // keeps 20 significant bits, which is plenty for correlation and
+        // leaves room for the left-channel calibration gain without clipping.
+        const int32_t raw_left = read_buffer_[i * 2] >> 12;
+        const int32_t raw_right = read_buffer_[i * 2 + 1] >> 12;
+        const float left = doa_band_left_.Process(static_cast<float>(raw_left) * left_gain_);
+        const float right = doa_band_right_.Process(static_cast<float>(raw_right));
+        doa_buffer_[i * 2] = static_cast<int32_t>(left);
+        doa_buffer_[i * 2 + 1] = static_cast<int32_t>(right);
+#if DUAL_MIC_MONO_CHANNEL == 0
+        dest[i] = clamp_i16(left);
+#elif DUAL_MIC_MONO_CHANNEL == 1
+        dest[i] = clamp_i16(right);
+#else
+        dest[i] = clamp_i16(0.5f * (static_cast<float>(raw_left) + static_cast<float>(raw_right)));
+#endif
     }
     doa_.Feed(doa_buffer_, frames * 2);
     return frames;

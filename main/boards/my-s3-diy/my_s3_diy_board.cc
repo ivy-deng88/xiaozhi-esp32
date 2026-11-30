@@ -10,6 +10,7 @@
 #include "dual_mic_audio_codec.h"
 #include "led/single_led.h"
 #include "mcp_server.h"
+#include "servo_panner.h"
 #include "settings.h"
 
 #include <display/oled_display.h>
@@ -39,6 +40,7 @@ private:
     Button volume_up_button_;
     Button volume_down_button_;
     CompositeDisplay* display_ = nullptr;
+    std::unique_ptr<ServoPanner> servo_;
 
     // ---------------------------------------------------------------- OLED
 
@@ -261,6 +263,39 @@ private:
         });
     }
 
+    // ---------------------------------------------------------------- servo
+
+#if SERVO_ENABLED
+    static void ServoTaskEntry(void* arg) { static_cast<MyS3DiyBoard*>(arg)->ServoTask(); }
+
+    void ServoTask() {
+        // Let Wi-Fi / AFE / audio bring-up finish before forcing the codec.
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        for (;;) {
+#if DUAL_MIC_ENABLED
+            auto* mic = static_cast<DualMicAudioCodec*>(GetAudioCodec());
+            if (mic != nullptr && servo_ != nullptr) {
+                servo_->SetBearing(mic->GetLockedAngle());
+            }
+#endif
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+
+    void InitializeServo() {
+        servo_ = std::make_unique<ServoPanner>(SERVO_PWM_PIN, SERVO_CENTER_DEG,
+                                               SERVO_DEG_PER_BEARING, SERVO_SIGN,
+                                               SERVO_MIN_DEG, SERVO_MAX_DEG);
+        if (xTaskCreatePinnedToCore(ServoTaskEntry, "servo_pan", 3072, this, 1, nullptr, 0) !=
+            pdPASS) {
+            ESP_LOGE(TAG, "Failed to start servo task");
+        } else {
+            ESP_LOGI(TAG, "Servo pan enabled (GPIO%d, center=%.0f)", (int)SERVO_PWM_PIN,
+                     SERVO_CENTER_DEG);
+        }
+    }
+#endif
+
 public:
     MyS3DiyBoard()
         : boot_button_(BOOT_BUTTON_GPIO),
@@ -278,6 +313,9 @@ public:
         InitializeEyeStyle();
         RegisterEyeTools();
         InitializeButtons();
+#if SERVO_ENABLED
+        InitializeServo();
+#endif
         ESP_LOGI(TAG, "my-s3-diy board ready");
     }
 

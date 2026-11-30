@@ -11,7 +11,79 @@
 #include <freertos/task.h>
 
 #include <atomic>
+#include <cmath>
 #include <mutex>
+
+// 2nd-order Butterworth biquad (RBJ cookbook) applied per channel to the DOA
+// copy only, never to the mono ASR path.
+struct DoaBiquad {
+    void InitHighPass(float sample_rate, float cutoff_hz) {
+        const float w0 = Omega(cutoff_hz, sample_rate);
+        const float cos_w0 = cosf(w0);
+        const float alpha = sinf(w0) / (2.0f * kButterworthQ);
+        const float a0 = 1.0f + alpha;
+        b0_ = (1.0f + cos_w0) * 0.5f / a0;
+        b1_ = -(1.0f + cos_w0) / a0;
+        b2_ = b0_;
+        a1_ = -2.0f * cos_w0 / a0;
+        a2_ = (1.0f - alpha) / a0;
+    }
+
+    void InitLowPass(float sample_rate, float cutoff_hz) {
+        const float w0 = Omega(cutoff_hz, sample_rate);
+        const float cos_w0 = cosf(w0);
+        const float alpha = sinf(w0) / (2.0f * kButterworthQ);
+        const float a0 = 1.0f + alpha;
+        b0_ = (1.0f - cos_w0) * 0.5f / a0;
+        b1_ = (1.0f - cos_w0) / a0;
+        b2_ = b0_;
+        a1_ = -2.0f * cos_w0 / a0;
+        a2_ = (1.0f - alpha) / a0;
+    }
+
+    float Process(float x) {
+        const float y = b0_ * x + b1_ * x1_ + b2_ * x2_ - a1_ * y1_ - a2_ * y2_;
+        x2_ = x1_;
+        x1_ = x;
+        y2_ = y1_;
+        y1_ = y;
+        return y;
+    }
+
+private:
+    static constexpr float kButterworthQ = 0.70710678f;
+    static constexpr float kPi = 3.14159265f;
+
+    static float Omega(float cutoff_hz, float sample_rate) {
+        return 2.0f * kPi * cutoff_hz / sample_rate;
+    }
+
+    float b0_ = 1.0f, b1_ = 0.0f, b2_ = 0.0f, a1_ = 0.0f, a2_ = 0.0f;
+    float x1_ = 0.0f, x2_ = 0.0f, y1_ = 0.0f, y2_ = 0.0f;
+};
+
+// Speech band-pass in front of the correlator. Two effects matter here:
+//  - below ~500 Hz a room is one large coherent pressure field, so both mics
+//    see essentially the same waveform and the correlation peak collapses into
+//    a wide plateau around lag 0 (the "prom" values below 0.05 in the logs);
+//  - above ~3.5 kHz only hiss and sibilance remain, which adds jitter.
+// Keeping roughly 500 Hz - 3.5 kHz makes the peak narrow enough (about 5
+// samples wide) that its position actually means a direction.
+struct DoaBandPass {
+    void Init(float sample_rate) {
+        high_.InitHighPass(sample_rate, kHighPassHz);
+        low_.InitLowPass(sample_rate, kLowPassHz);
+    }
+
+    float Process(float x) { return low_.Process(high_.Process(x)); }
+
+private:
+    static constexpr float kHighPassHz = 500.0f;
+    static constexpr float kLowPassHz = 3500.0f;
+
+    DoaBiquad high_;
+    DoaBiquad low_;
+};
 
 // Consumes interleaved L/R PCM frames, estimates the bearing with a
 // normalised cross-correlation, and logs it at a low rate. The high-priority
@@ -20,21 +92,30 @@ class DualMicDoaProcessor {
 public:
     void Init(int sample_rate, int mic_distance_mm);
     void Deinit();
-    void Feed(const int16_t* interleaved, int slots);
+    void Feed(const int32_t* interleaved, int slots);
     void SetVoiceActive(bool active);
     float GetLockedAngle() const { return locked_angle_.load(); }
 
 private:
     static constexpr int kFramesPerFeed = 160;   // 10 ms @ 16 kHz
-    static constexpr int kQueueLength = 32;
-    static constexpr int kWindowFrames = 1280;  // 80 ms @ 16 kHz
+    // 160 ms of slack. Frames hold 32-bit samples (see below), so this queue is
+    // already ~20 KB of internal RAM.
+    static constexpr int kQueueLength = 16;
+    // 160 ms @ 16 kHz. Twice the window collects ~3 dB more of the coherent
+    // talker component, which matters because the 130 mm bar only spans 6.06
+    // samples at 16 kHz (1 sample = 9.5 deg), so the correlation peak is easy
+    // to lose in room noise.
+    static constexpr int kWindowFrames = 2560;
     static constexpr int kMaxLag = 16;
     static constexpr int kAngleHistorySize = 7;
 
+    // 32-bit on purpose: the left channel is scaled up by DUAL_MIC_LEFT_GAIN and
+    // a 16-bit intermediate would clip hard on loud speech, destroying the
+    // inter-channel delay the bearing is computed from.
     struct Frame {
         int frames;
-        int16_t left[kFramesPerFeed];
-        int16_t right[kFramesPerFeed];
+        int32_t left[kFramesPerFeed];
+        int32_t right[kFramesPerFeed];
     };
 
     static void TaskEntry(void* arg);
@@ -48,11 +129,12 @@ private:
     int mic_distance_mm_ = 90;
     int max_lag_ = 5;
 
-    int16_t left_window_[kWindowFrames] = {0};
-    int16_t right_window_[kWindowFrames] = {0};
+    int32_t left_window_[kWindowFrames] = {0};
+    int32_t right_window_[kWindowFrames] = {0};
     int window_count_ = 0;
     int process_counter_ = 0;
     TickType_t last_log_ticks_ = 0;
+    TickType_t last_idle_log_ticks_ = 0;
     float smoothed_angle_ = 0.0f;
     uint32_t dropped_frames_ = 0;
     int valid_count_ = 0;
@@ -61,8 +143,10 @@ private:
     int angle_history_count_ = 0;
     int angle_history_index_ = 0;
     TickType_t last_lock_ticks_ = 0;
+    TickType_t last_silence_ticks_ = 0;
     bool lock_initialized_ = false;
     std::atomic<float> locked_angle_{0.0f};
+    float median_angle_ = 0.0f;  // median of the recent accepted angles (this utterance)
 
     std::atomic<bool> voice_active_{false};
     std::atomic<bool> reset_window_{false};
@@ -97,7 +181,9 @@ private:
     DualMicDoaProcessor doa_;
     float left_gain_ = 1.0f;
     int32_t read_buffer_[kMaxSlots] = {0};
-    int16_t doa_buffer_[kMaxSlots] = {0};
+    int32_t doa_buffer_[kMaxSlots] = {0};
+    DoaBandPass doa_band_left_;
+    DoaBandPass doa_band_right_;
 };
 
 #endif  // _MY_S3_DIY_DUAL_MIC_AUDIO_CODEC_H_
