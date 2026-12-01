@@ -66,6 +66,8 @@ private:
 //  - below ~500 Hz a room is one large coherent pressure field, so both mics
 //    see essentially the same waveform and the correlation peak collapses into
 //    a wide plateau around lag 0 (the "prom" values below 0.05 in the logs);
+//  - above the spatial aliasing frequency c/(2d) two mirrored bearings
+//    produce the same peak, so the delay no longer identifies a direction.
 //  - above ~3.5 kHz only hiss and sibilance remain, which adds jitter.
 // Keeping roughly 500 Hz - 3.5 kHz makes the peak narrow enough (about 5
 // samples wide) that its position actually means a direction.
@@ -79,6 +81,12 @@ struct DoaBandPass {
 
 private:
     static constexpr float kHighPassHz = 500.0f;
+    // Do not narrow this on spatial-aliasing grounds. c/(2d) for the 130 mm
+    // bar is 1319 Hz, but cutting the band to 1.2 kHz was measured to be worse
+    // than the aliasing it removes: 160 ms then holds too few coherent cycles,
+    // the peak turns into a wide plateau and the lag runs away across a single
+    // utterance (delay swinging 1.8 <-> 6.0, i.e. bearing 41 deg <-> 17 deg).
+    // 3.5 kHz is the bandwidth DOA_BEARING_OFFSET_DEG was calibrated at.
     static constexpr float kLowPassHz = 3500.0f;
 
     DoaBiquad high_;
@@ -107,7 +115,12 @@ private:
     // to lose in room noise.
     static constexpr int kWindowFrames = 2560;
     static constexpr int kMaxLag = 16;
-    static constexpr int kAngleHistorySize = 7;
+    // 5, not 7. With 7 samples the median is the 4th of the sorted window, so a
+    // single stale reading still shifts it, and the sliding window keeps that
+    // reading alive long enough to drag the target back for a frame or two -
+    // the servo showed it as a small reverse twitch. 5 samples put the median
+    // in the middle of a 3-1-1 split, so one outlier cannot move it at all.
+    static constexpr int kAngleHistorySize = 5;
 
     // 32-bit on purpose: the left channel is scaled up by DUAL_MIC_LEFT_GAIN and
     // a 16-bit intermediate would clip hard on loud speech, destroying the
@@ -145,6 +158,8 @@ private:
     TickType_t last_lock_ticks_ = 0;
     TickType_t last_silence_ticks_ = 0;
     bool lock_initialized_ = false;
+    // Consecutive windows whose median agreed on moving past the deadband.
+    int overshoot_runs_ = 0;
     std::atomic<float> locked_angle_{0.0f};
     float median_angle_ = 0.0f;  // median of the recent accepted angles (this utterance)
 
@@ -180,6 +195,10 @@ private:
     std::mutex data_if_mutex_;
     DualMicDoaProcessor doa_;
     float left_gain_ = 1.0f;
+    // Set by EnableInput(). An INMP441 emits a large transient while its
+    // internal regulator settles after the shared SCK/WS lines start, which
+    // used to reach the AFE on the first frame after enable and break wake-up.
+    int discard_reads_ = 0;
     int32_t read_buffer_[kMaxSlots] = {0};
     int32_t doa_buffer_[kMaxSlots] = {0};
     DoaBandPass doa_band_left_;

@@ -357,8 +357,11 @@ EyeCompositor: Eye expression -> happy(喜) (3000 ms)
 ## 12. 后续计划
 
 - 当前两只眼睛都已按正式布局启用（`EYE_RIGHT_ENABLED = 1`）；
-- 双麦 DOA 算出的方位角通过 `DualEyeDisplay::SetGazeAngle()` 驱动瞳孔；
-- 舵机（`SERVO_PWM_PIN = GPIO39`，右侧排针）跟随同一方位角；
+- **瞳孔故意不跟随 DOA**：面对面场景要求视线保持正视，眼睛跟着方位角瞟会像
+  斜眼看人。`DualEyeDisplay::SetGazeAngle()` 与 `EyeCompositor::SetGazeAngle()`
+  保持可用但无人调用，想改回"转眼珠"只需在板级建一个常驻任务周期性调用它；
+- DOA 方位角驱动**舵机**（`SERVO_PWM_PIN = GPIO39`，右侧排针，`SERVO_ENABLED = 1`），
+  1:1 跟随，实现与标定步骤见 `README.md` 的舵机一节；
 - 如需进一步调表情，只调 `eye_compositor.cc` 里 8 组 `ExpressionPose` 即可；
 - 按需移植 RoPet 的纹理皮肤（建议先只移植虹膜纹理）。
 

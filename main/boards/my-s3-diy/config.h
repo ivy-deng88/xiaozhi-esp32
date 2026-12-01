@@ -72,8 +72,8 @@
 
 // Debug: log the raw L/R mic RMS every ~3 s even when nobody is speaking, so
 // you can confirm the microphones carry signal before VAD/wake ever fires.
-// Set to 0 once the hardware is verified (otherwise it prints at idle forever).
-#define DUAL_MIC_LOG_IDLE_LEVEL 1
+// Set to 1 again if a mic dies or is re-wired; 0 keeps the idle log quiet.
+#define DUAL_MIC_LOG_IDLE_LEVEL 0
 
 // I2S mic pins moved to the lower left header, next to the C board.
 #define AUDIO_I2S_MIC_GPIO_WS GPIO_NUM_10
@@ -158,13 +158,14 @@
 #define EYE_DEFAULT_STYLE "default"
 
 // Pan servo (step 4). The two mics are mounted left/right, so a DOA bearing
-// of 0 deg is the line through the robot's front (12 o'clock) AND back
-// (6 o'clock). The user sits behind the robot (6 o'clock), so bearing 0
+// of 0 deg is the line through the array's axis: its front (12 o'clock) AND
+// back (6 o'clock) both map to 0. The user faces the robot, so bearing 0
 // already points at the user; positive/negative pans toward either side.
 //
 // The servo is parked so its horn points at the user at bearing 0 and follows
-// the bearing while the user speaks. Set SERVO_ENABLED to 1 once the SG90 is
-// wired to SERVO_PWM_PIN (signal only; servo VCC/GND from the 5V rail).
+// the bearing while the user speaks. The user stands directly opposite the
+// robot and only walks across its front, so the whole walk stays inside
+// roughly +-60 deg of bearing, far from the +-90 deg endfire limit.
 //
 // SERVO_PWM_PIN is on the right-hand header (J3) because that side faces the
 // servo hanging under the C board. Of the pins left free there (GPIO1, GPIO2,
@@ -172,15 +173,16 @@
 // so the servo wire can follow the existing eye bundle down the right edge.
 // GPIO39 is also MTCK, but JTAG is already unusable here (GPIO41/42 carry the
 // OLED), and flashing/monitoring go over UART on 43/44.
-#define SERVO_ENABLED 0
+#define SERVO_ENABLED 1
 #define SERVO_PWM_PIN GPIO_NUM_39
 #define SERVO_CENTER_DEG 90.0f  // servo pulse angle when bearing == 0 (points at user)
-// 0.6, not 1.0: a 130 mm array sampled at 16 kHz only spans 6.06 samples, so
-// 1 sample == 9.5 deg and the bearing wobbles by +-5..10 deg even for a fixed
-// talker. Tracking 1:1 feeds that wobble straight to the horn; 0.6 keeps the
-// visible motion smooth and still covers +-55 deg of bearing with +-33 deg of
-// servo travel.
-#define SERVO_DEG_PER_BEARING 0.6f
+// 1.0 so the horn tracks the bearing 1:1: walking from bearing -15 deg to
+// +45 deg pans the horn exactly 60 deg. A 130 mm array at 16 kHz still makes
+// 1 sample == 9.45 deg, so the bearing wobbles by +-5..10 deg for a fixed
+// talker; the bearing lock's 5 deg deadband and 20 deg/s slew limit already
+// remove most of that, so the horn drifts over smoothly instead of jittering.
+// Drop to 0.8 only if the horn visibly hunts on the real robot.
+#define SERVO_DEG_PER_BEARING 1.0f
 #define SERVO_SIGN (+1.0f)  // flip to -1.0f if the horn pans the wrong way
 #define SERVO_MIN_DEG 20.0f  // keep a margin so the horn never hits its stops
 #define SERVO_MAX_DEG 160.0f

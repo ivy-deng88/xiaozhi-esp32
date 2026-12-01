@@ -16,6 +16,12 @@ constexpr int kMinPulseUs = 500;
 constexpr int kMaxPulseUs = 2500;
 constexpr int kPeriodUs = 20000;
 constexpr int kDutyMax = (1 << 14) - 1;
+// 14-bit resolution at 50 Hz needs a source of at least 819 kHz. XTAL is fixed
+// at 40 MHz and always running, so pick it explicitly instead of LEDC_AUTO_CLK:
+// AUTO_CLK resolves to the APB clock on many parts, and its divider for 50 Hz
+// is coarse enough that the real frame rate drifts off 50 Hz, which SG90 reads
+// as a malformed pulse and treats as "no signal" (no movement at all).
+constexpr ledc_clk_cfg_t kClockSource = LEDC_USE_XTAL_CLK;
 // Ignore sub-degree moves so the pan does not buzz while the bearing is stable.
 constexpr float kMinStepDeg = 1.5f;
 }  // namespace
@@ -33,14 +39,13 @@ ServoPanner::ServoPanner(gpio_num_t pin, float center_deg, float deg_per_bearing
     timer.duty_resolution = kResolution;
     timer.timer_num = kTimer;
     timer.freq_hz = kFreqHz;
-    timer.clk_cfg = LEDC_AUTO_CLK;
+    timer.clk_cfg = kClockSource;
     ESP_ERROR_CHECK(ledc_timer_config(&timer));
 
     ledc_channel_config_t channel = {};
     channel.gpio_num = pin_;
     channel.speed_mode = kMode;
     channel.channel = kChannel;
-    channel.intr_type = LEDC_INTR_DISABLE;
     channel.timer_sel = kTimer;
     channel.duty = 0;
     channel.hpoint = 0;
@@ -75,6 +80,10 @@ void ServoPanner::SetAngle(float servo_deg) {
 void ServoPanner::WritePulse(int pulse_us) {
     const uint32_t duty =
         (uint32_t)((int64_t)pulse_us * kDutyMax / kPeriodUs);
+    // ledc_set_duty_and_update() would be the thread-safe option, but it routes
+    // through the fade service and fails with ESP_FAIL unless ledc_fade_func_
+    // install() was called first, which this driver never does. Plain
+    // set_duty + update_duty has no such dependency.
     ledc_set_duty(kMode, kChannel, duty);
     ledc_update_duty(kMode, kChannel);
 }

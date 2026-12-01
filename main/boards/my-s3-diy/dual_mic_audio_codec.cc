@@ -16,7 +16,13 @@ namespace {
 constexpr float kSpeedOfSound = 343.0f;
 constexpr float kPi = 3.14159265f;
 constexpr float kRadToDeg = 180.0f / kPi;
-constexpr float kMinConfidence = 0.35f;
+// 0.55, not 0.35: a stationary talker on the left side of the array sits at a
+// bearing where the correlation peak is flat-topped, so conf routinely falls to
+// 0.34..0.50 while the peak position is already garbage. Those frames do reach
+// 0.35 and used to poison angle_history_ (one measurement had med=-34.4 next to
+// raw=26.0, a 60 deg split inside a single window). Trustworthy frames in the
+// same recording all read 0.68..0.90, so the gate belongs between those bands.
+constexpr float kMinConfidence = 0.55f;
 constexpr float kMinRms = 40.0f;
 constexpr float kMaxRmsRatio = 2.5f;
 constexpr int kMinValidRuns = 5;
@@ -27,15 +33,29 @@ constexpr int kLogIntervalMs = 500;
 // exclusion covers the main lobe itself: at 0 deg the peak is flat-topped and
 // its own shoulders must not count as rivals, otherwise every broadside
 // measurement would be rejected as ambiguous.
-constexpr float kMinPeakProminence = 0.06f;
+// 0.15, not 0.06: the frames that made the servo swing had prom=0.14, i.e. the
+// winner barely beat its rivals. A real bearing in this room shows prom 0.45+.
+constexpr float kMinPeakProminence = 0.15f;
 constexpr int kPeakRivalDistance = 4;
 
 // Servo-facing target lock: reject outliers, then move slowly toward the
 // median of recent valid bearings. Invalid windows hold the previous target.
-constexpr float kLockConfidence = 0.50f;
+// 0.62: stricter than kMinConfidence, because a sample that only just qualifies
+// still drags the target median. The 0.40..0.50 band is exactly where the bad
+// readings cluster.
+constexpr float kLockConfidence = 0.62f;
 constexpr float kLockMaxRatio = 2.0f;
-constexpr float kLockDeadbandDeg = 5.0f;
-constexpr float kLockSlewDegPerSec = 20.0f;
+// 10 deg, not 5: a fixed talker reads +-5..10 deg of jitter (1 sample of a
+// 130 mm array at 16 kHz is 9.45 deg), and with the servo tracking 1:1 a 5 deg
+// deadband let that jitter through as a visible buzz. 10 deg still tracks a
+// walk across the front (the +-60 deg walk moves the target in steps of 20 deg
+// or more) while suppressing the standstill hum.
+constexpr float kLockDeadbandDeg = 10.0f;
+constexpr float kLockSlewDegPerSec = 12.0f;
+// Confirmations required before a move beyond the deadband is honoured. Each
+// Compute() runs on a fresh 160 ms window, so 2 runs need the same out-of-band
+// direction to persist for at least two windows before the horn follows it.
+constexpr int kLockConfirmRuns = 2;
 // A silence gap longer than this starts a new utterance: drop the previous
 // target lock so a short phrase is not dragged toward the old bearing.
 constexpr int kUtteranceGapMs = 1000;
@@ -95,6 +115,9 @@ void DualMicDoaProcessor::SetVoiceActive(bool active) {
         // previous seat and back.
         median_angle_ = 0.0f;
         smoothed_angle_ = 0.0f;
+        // Never let a confirmation streak cross an utterance boundary: the next
+        // phrase must earn its own two windows before the horn moves again.
+        overshoot_runs_ = 0;
         if (last_silence_ticks_ == 0 ||
             (now - last_silence_ticks_) > pdMS_TO_TICKS(kUtteranceGapMs)) {
             lock_initialized_ = false;
@@ -347,10 +370,22 @@ void DualMicDoaProcessor::Compute() {
             locked_angle_.store(median_angle);
             lock_initialized_ = true;
             last_lock_ticks_ = now;
+            overshoot_runs_ = 0;
         } else {
             const float current = locked_angle_.load();
             const float delta = median_angle - current;
-            if (fabsf(delta) >= kLockDeadbandDeg) {
+            if (fabsf(delta) < kLockDeadbandDeg) {
+                // Inside the deadband the horn already points at the talker, so
+                // a fresh median there is jitter, not a move. Clear the streak
+                // instead of nudging, which is what stopped the reverse twitch.
+                overshoot_runs_ = 0;
+            } else if (++overshoot_runs_ < kLockConfirmRuns) {
+                // Beyond the deadband but not yet confirmed by enough
+                // consecutive windows: hold. A stationary talker on the left side
+                // of the array alternates between medians ~12 deg apart (one
+                // sample of a 130 mm bar is 9.45 deg), so a single window would
+                // move the horn toward a reading that the next window cancels.
+            } else {
                 float dt_s = static_cast<float>(now - last_lock_ticks_) *
                              (portTICK_PERIOD_MS / 1000.0f);
                 if (dt_s <= 0.0f || dt_s > 0.5f) {
@@ -359,6 +394,7 @@ void DualMicDoaProcessor::Compute() {
                 const float step = std::min(fabsf(delta), kLockSlewDegPerSec * dt_s);
                 locked_angle_.store(current + (delta > 0.0f ? step : -step));
                 last_lock_ticks_ = now;
+                overshoot_runs_ = 0;
             }
         }
     }
@@ -511,6 +547,12 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
 
     const int got_slots = bytes_read / sizeof(int32_t);
     const int frames = got_slots / 2;
+    if (discard_reads_ > 0) {
+        // Mic settling transient right after i2s_channel_enable(); throw the
+        // buffer away instead of handing it to the AFE or the DOA worker.
+        --discard_reads_;
+        return 0;
+    }
     auto clamp_i16 = [](float value) -> int16_t {
         return value > INT16_MAX ? INT16_MAX : (value < -INT16_MAX ? -INT16_MAX : (int16_t)value);
     };
@@ -521,14 +563,18 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
         // leaves room for the left-channel calibration gain without clipping.
         const int32_t raw_left = read_buffer_[i * 2] >> 12;
         const int32_t raw_right = read_buffer_[i * 2 + 1] >> 12;
-        const float left = doa_band_left_.Process(static_cast<float>(raw_left) * left_gain_);
-        const float right = doa_band_right_.Process(static_cast<float>(raw_right));
-        doa_buffer_[i * 2] = static_cast<int32_t>(left);
-        doa_buffer_[i * 2 + 1] = static_cast<int32_t>(right);
+        // The DOA band-pass must stay on this local copy only. Feeding it back
+        // into dest[] band-limits the ASR/wake-word signal as well, and the
+        // wake word needs the full speech band: with the upper cut at 1.2 kHz
+        // WakeNet stops firing outright.
+        doa_buffer_[i * 2] =
+            static_cast<int32_t>(doa_band_left_.Process(static_cast<float>(raw_left) * left_gain_));
+        doa_buffer_[i * 2 + 1] =
+            static_cast<int32_t>(doa_band_right_.Process(static_cast<float>(raw_right)));
 #if DUAL_MIC_MONO_CHANNEL == 0
-        dest[i] = clamp_i16(left);
+        dest[i] = clamp_i16(static_cast<float>(raw_left) * left_gain_);
 #elif DUAL_MIC_MONO_CHANNEL == 1
-        dest[i] = clamp_i16(right);
+        dest[i] = clamp_i16(static_cast<float>(raw_right));
 #else
         dest[i] = clamp_i16(0.5f * (static_cast<float>(raw_left) + static_cast<float>(raw_right)));
 #endif
@@ -544,6 +590,12 @@ void DualMicAudioCodec::EnableInput(bool enable) {
     }
     if (enable) {
         ESP_ERROR_CHECK(i2s_channel_enable(rx_handle_));
+        // Drop the first handful of reads. INMP441 regulators settle over a
+        // few ms and the shared clock lines are unstable until they do; the
+        // first frames read back an enormous transient (observed once as
+        // L=82116 R=20559 against a ~250 baseline) that reaches the AFE and
+        // stops the wake word from firing.
+        discard_reads_ = 5;
     } else {
         ESP_ERROR_CHECK(i2s_channel_disable(rx_handle_));
     }

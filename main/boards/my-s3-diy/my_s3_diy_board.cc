@@ -40,6 +40,12 @@ private:
     Button volume_up_button_;
     Button volume_down_button_;
     CompositeDisplay* display_ = nullptr;
+    // Set by GetAudioCodec() when the dual-mic path is compiled in. The pan
+    // servo task reads the bearing from here instead of casting the codec it
+    // gets back from Board::GetAudioCodec(): the build runs with -fno-rtti, so
+    // dynamic_cast is unavailable and a static_cast would silently reinterpret
+    // a single-mic codec if DUAL_MIC_ENABLED were flipped off.
+    DualMicAudioCodec* dual_mic_codec_ = nullptr;
     std::unique_ptr<ServoPanner> servo_;
 
     // ---------------------------------------------------------------- OLED
@@ -273,9 +279,8 @@ private:
         vTaskDelay(pdMS_TO_TICKS(3000));
         for (;;) {
 #if DUAL_MIC_ENABLED
-            auto* mic = static_cast<DualMicAudioCodec*>(GetAudioCodec());
-            if (mic != nullptr && servo_ != nullptr) {
-                servo_->SetBearing(mic->GetLockedAngle());
+            if (dual_mic_codec_ != nullptr && servo_ != nullptr) {
+                servo_->SetBearing(dual_mic_codec_->GetLockedAngle());
             }
 #endif
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -334,6 +339,7 @@ public:
                                              AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK,
                                              AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN,
                                              DUAL_MIC_DISTANCE_MM, DUAL_MIC_LEFT_GAIN);
+        dual_mic_codec_ = &audio_codec;
         return &audio_codec;
 #else
         static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
