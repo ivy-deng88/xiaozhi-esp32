@@ -23,7 +23,13 @@ constexpr int kDutyMax = (1 << 14) - 1;
 // as a malformed pulse and treats as "no signal" (no movement at all).
 constexpr ledc_clk_cfg_t kClockSource = LEDC_USE_XTAL_CLK;
 // Ignore sub-degree moves so the pan does not buzz while the bearing is stable.
-constexpr float kMinStepDeg = 1.5f;
+// 3 deg, not 1.5: the bearing is polled at 10 Hz while a stationary talker
+// reads +-5..10 deg of jitter, so a 1.5 deg threshold still let a few of those
+// through per second and re-wrote the pulse - exactly the buzz reported after
+// the servo settles. The DOA lock's own 10 deg deadband already removes the
+// bulk of the jitter before it reaches here, so 3 deg only has to stop the
+// last fraction of a step that slipped through.
+constexpr float kMinStepDeg = 3.0f;
 }  // namespace
 
 ServoPanner::ServoPanner(gpio_num_t pin, float center_deg, float deg_per_bearing, float sign,

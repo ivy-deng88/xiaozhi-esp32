@@ -50,8 +50,17 @@ constexpr float kLockMaxRatio = 2.0f;
 // deadband let that jitter through as a visible buzz. 10 deg still tracks a
 // walk across the front (the +-60 deg walk moves the target in steps of 20 deg
 // or more) while suppressing the standstill hum.
+//
+// The deadband is also the minimum move size: see kLockMinStepDeg.
 constexpr float kLockDeadbandDeg = 10.0f;
 constexpr float kLockSlewDegPerSec = 12.0f;
+// Every confirmed move covers at least one deadband, even when the slew-rate
+// budget for the elapsed time is smaller. A 30 deg error taken as 16 bites of
+// 1.9 deg meant the pan task (100 ms beat) applied a fresh, larger position on
+// almost every tick, so the horn crept for 2.5 s and never settled - that
+// continuous creep was the buzz and the small reverse twitch. One deadband per
+// confirmed move settles the servo once, then the deadband holds it still.
+constexpr float kLockMinStepDeg = 10.0f;
 // Confirmations required before a move beyond the deadband is honoured. Each
 // Compute() runs on a fresh 160 ms window, so 2 runs need the same out-of-band
 // direction to persist for at least two windows before the horn follows it.
@@ -391,7 +400,16 @@ void DualMicDoaProcessor::Compute() {
                 if (dt_s <= 0.0f || dt_s > 0.5f) {
                     dt_s = 0.04f;
                 }
-                const float step = std::min(fabsf(delta), kLockSlewDegPerSec * dt_s);
+                // The slew budget alone is 1.9 deg per 160 ms window, so a 30 deg
+                // error became ~16 separate writes. The pan task (100 ms beat) then
+                // handed the servo a new, still-growing position on nearly every
+                // tick: the horn crept for seconds and never parked, which is the
+                // buzz and the small reverse twitch you saw. Floor the step at one
+                // deadband so a confirmed move lands in one jump, after which the
+                // deadband holds it still.
+                const float slew = kLockSlewDegPerSec * dt_s;
+                const float step =
+                    std::min(fabsf(delta), std::max(slew, kLockMinStepDeg));
                 locked_angle_.store(current + (delta > 0.0f ? step : -step));
                 last_lock_ticks_ = now;
                 overshoot_runs_ = 0;

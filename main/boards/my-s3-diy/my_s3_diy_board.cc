@@ -28,6 +28,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <cmath>
+
 #include <memory>
 
 #define TAG "MyS3Diy"
@@ -277,10 +279,19 @@ private:
     void ServoTask() {
         // Let Wi-Fi / AFE / audio bring-up finish before forcing the codec.
         vTaskDelay(pdMS_TO_TICKS(3000));
+        float last_bearing = NAN;  // force one write on the first tick
         for (;;) {
 #if DUAL_MIC_ENABLED
             if (dual_mic_codec_ != nullptr && servo_ != nullptr) {
-                servo_->SetBearing(dual_mic_codec_->GetLockedAngle());
+                // Only write when the target actually moved. Rewriting the same
+                // pulse 10 times a second keeps the SG90 comparing its position
+                // against the command continuously, which is what hums and
+                // buzzes once the horn already sits at the target angle.
+                const float bearing = dual_mic_codec_->GetLockedAngle();
+                if (isnan(last_bearing) || fabsf(bearing - last_bearing) > 0.0f) {
+                    servo_->SetBearing(bearing);
+                    last_bearing = bearing;
+                }
             }
 #endif
             vTaskDelay(pdMS_TO_TICKS(100));
