@@ -136,13 +136,21 @@
 #if EYE_USE_RIGHT_HEADER
 // Right-hand header. The signal bundle exits toward the right edge of the C
 // board, keeping the two round panels clear. Only the two CS wires use the
-// left-hand header: left CS = GPIO13, right CS = GPIO14.
+// left-hand header, in its UPPER half: left CS = GPIO17, right CS = GPIO18.
+//
+// Why not GPIO13/14 (the previous choice): those are J1 pins 21/22, i.e. the
+// two pins immediately above the J1 5V pin (pin 23). One mis-inserted dupont
+// there puts the board's 5V rail straight into a panel's CS input, and that
+// same corner also carried the mic's SCK/WS/SD wires. Moving the CS pair up to
+// GPIO17/18 leaves only GPIO10/11/12 (mic) near the 5V pin.
+// GPIO17/18 are otherwise free: not strapping (0/3/45/46), not USB (19/20),
+// not flash/PSRAM (26-37), not UART0 (43/44), not the RGB LED (48).
 #define EYE_SPI_RST_PIN GPIO_NUM_40
-#define EYE_LEFT_CS_PIN GPIO_NUM_13
+#define EYE_LEFT_CS_PIN GPIO_NUM_17
 #define EYE_SPI_DC_PIN GPIO_NUM_38
 #define EYE_SPI_MOSI_PIN GPIO_NUM_47
 #define EYE_SPI_SCLK_PIN GPIO_NUM_21
-#define EYE_RIGHT_CS_PIN GPIO_NUM_14
+#define EYE_RIGHT_CS_PIN GPIO_NUM_18
 #else
 #define EYE_SPI_SCLK_PIN GPIO_NUM_12
 #define EYE_SPI_MOSI_PIN GPIO_NUM_11

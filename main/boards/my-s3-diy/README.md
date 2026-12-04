@@ -13,10 +13,10 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 | 主控 | ESP32-S3-DevKitC-1 N16R8 | — |
 | 状态屏 | 0.91" SSD1306 128×32 | I2C |
 | 双眼 | 2× GC9A01 240×240 | SPI（共总线，双 CS） |
-| 麦克风 | INMP441 | I2S（单工） |
+| 麦克风 | 2× INMP441 | I2S（单工，共用时钟，L/R 分声道） |
 | 功放 | MAX98357A | I2S（单工） |
-| 按键 | 3× 轻触开关 + BOOT | GPIO |
-| 舵机 | 预留（第四步） | PWM |
+| 按键 | 3× 轻触开关 + BOOT | GPIO（当前三个键均 NC） |
+| 舵机 | MG996 13kg·cm 180° | PWM（GPIO39，5V/3A 独立供电） |
 
 ## 引脚
 
@@ -26,8 +26,8 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 | 48 | 板载 WS2812 | 状态灯 |
 | 42 / 41 | OLED SDA / SCL | 400 kHz，SDA=GPIO42，SCL=GPIO41 |
 | 21 / 47 / 38 / 40 | 双屏 SCLK / MOSI / DC / RST | SPI2，右侧排针 |
-| 13 / 14 | 左眼 CS / 右眼 CS | 左侧排针 |
-| 17 | 空闲 | 7 针圆屏没有 BLK，背光在模块内部常亮 |
+| 17 / 18 | 左眼 CS / 右眼 CS | 左侧排针上半部（原 13/14，已上移躲开 J1 底部 5V） |
+| 13 / 14 | 现空闲 | 原来是双屏 CS；留作第二舵机信号等扩展 |
 | 10 / 11 / 12 | 双麦 WS / SCK / SD | 两只 INMP441 共用，SD 并联到 12 |
 | 15 / 16 / 7 | 功放 BCLK / LRCK / DIN | 与麦克风独立时钟 |
 | 47 / 40 / 39 | 原 CHAT / VOL+ / VOL− | 当前均为 NC，未接线 |
@@ -43,7 +43,7 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 `config.h` 现在让 4 根共用 SPI 线沿开发板右侧排针和 C 板右边缘走，
 两根 CS 从左排针走，不再从眼睛上方跨过去：`EYE_USE_RIGHT_HEADER = 1`、
 `EYE_RIGHT_ENABLED = 1`。
-只有两个 CS 改用左侧 GPIO13 / GPIO14，其余 SPI 线仍从右侧走。
+只有两个 CS 改用左侧排针的 **上半部 GPIO17 / GPIO18**，其余 SPI 线仍从右侧走。
 
 | 圆屏引脚 | 接到 | 说明 |
 | :--- | :--- | :--- |
@@ -53,14 +53,19 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 | SDA / MOSI | GPIO47 | 两只屏共用 |
 | RES / RST | GPIO40 | 两只屏共用 |
 | DC | GPIO38 | 两只屏共用 |
-| CS（左眼） | GPIO13（左排针） | 左眼独占 |
-| CS（右眼） | GPIO14（左排针） | 右眼独占 |
+| CS（左眼） | GPIO17（左排针） | 左眼独占 |
+| CS（右眼） | GPIO18（左排针） | 右眼独占 |
 | （无 BLK） | 不接 | 7 针模块背光内部常亮 |
 
 右侧排针上可用的是 `GPIO1 / GPIO2 / GPIO21 / GPIO38 / GPIO39 / GPIO40 / GPIO47`。
 不要用 `19/20`（USB）、`35/36/37`（8MB PSRAM）、`43/44`（串口日志）、
 `45/46`（strapping）、`0`（BOOT）和 `48`（板载 RGB）；`41/42` 已经被 OLED 占用。
-两个 CS 现在改走左排针 GPIO13 / GPIO14，右排针的 GPIO39 / GPIO1 不再用于眼睛。
+
+> **为什么 CS 不在 13/14 了**：左排针最下面三针是 `GPIO14 / 5V / GND`，原来的
+> CS 正好压在 5V 上方，插错一格就把 5V 送进屏的 CS（GPIO 是推挽输出，还会反灌）；
+> 那一角还同时挤着麦的 SCK/WS/SD。改到 GPIO17/18 之后，只有 `GPIO10/11/12`（麦）
+> 还在 5V 附近。J1 底部那个 5V 针本项目根本不用，建议用热缩管包住。
+
 如果以后要改回左侧布局，把 `EYE_USE_RIGHT_HEADER` 设为 `0`，引脚会恢复为
 `SCLK=12 / MOSI=11 / DC=13 / RST=10 / 左CS=14 / 右CS=21`。
 
@@ -98,6 +103,7 @@ ESP32-S3-DevKitC-1（N16R8）面包板方案：一块 0.91" OLED 做状态/通�
 | `DUAL_MIC_LEFT_GAIN` | `3.0f` | 只配平 DOA 的左声道，让两路 `ac` 接近 |
 | `DUAL_MIC_MONO_CHANNEL` | `1` | ASR/唤醒用右麦；两路确认干净后改 `2`（平均） |
 | `DUAL_MIC_LOG_IDLE_LEVEL` | `0` | 静音不刷 `mic idle ac`；换麦/重接线时改 `1` 排错 |
+| `DUAL_MIC_LOG_RAW_DIAG` | `1` | 某一块接近满量程时打印原始 32bit 字（每秒最多一行），用来区分抢线 / 浮空 / 槽错位；修好后改 `0` |
 | `DOA_BEARING_SIGN` | `+1.0f` | 正负方向；往左走读数变正才改 `-1.0f` |
 | `DOA_BEARING_OFFSET_DEG` | `-35.0f` | 0° 指向你的中间座位（按实测标定） |
 | `SERVO_ENABLED` | `1` | 舵机总开关；默认已开 |
@@ -242,21 +248,29 @@ DOA 的计算门控是 **AFE 的 VAD**（`AudioService::OnVadStateChange` →
 - 麦的 VDD 与 GND 之间就近加 `0.1µF`（再并一个 `100~470µF` 更好）；
 - 屏的电源地与麦的地最后只在开发板电源排针处汇合（单点接地），不要在 C 板上乱串。
 
-### 舵机（SG90）：1:1 指向你
+### 舵机（MG996 13kg·cm）：1:1 指向你
 
 `SERVO_ENABLED` 已默认 `1`。信号线只接
-GPIO39（右侧排针，紧挨眼睛 RST 的 GPIO40），VCC/GND 走 C 板下排橙轨 5V，
-**和屏、麦的电源完全分开**；橙轨的地必须和控制板
+GPIO39（右侧排针，紧挨眼睛 RST 的 GPIO40），VCC/GND 走 C 板下排红/蓝轨 5V，
+**和屏、麦的电源完全分开**；那条蓝轨的地必须和控制板
 GND 连起来（共地），否则 PWM 脉宽没有参考电平，舵会完全不动
 （这是实测踩过的坑：没共地时舵机毫无反应，连上共地立刻正常）。
 
+供电用一个 **5V/3A 适配器 + DC 5.5×2.5 母座转 2P 杜邦公线**，两根公针插进下排轨；
+**2200µF 必须和舵机插在同一段轨道上**——2A 的启动脉冲（20~30ms）靠它就地供给，
+轨道只走平均值 0.1~0.5A。830 板电源轨中间有断点，跨段就断电。
+
+> 为什么不是 6V：MG996 的额定范围是 4.8~6.6V，5V 时扭矩约 10kg·cm（6V 是 13），
+> 转头够用，而且省掉一级降压和一次拨错档（7.4V）烧舵机的风险。
+> 为什么 3A：铭牌上的“工作电流 100mA”是空载值，启动峰值约 2A。
+
 ```c
 #define SERVO_ENABLED 1                  // 默认已开
-#define SERVO_PWM_PIN GPIO_NUM_39        // 右排针；只接信号线，供电走 C 板下排橙轨 5V
+#define SERVO_PWM_PIN GPIO_NUM_39        // 右排针；只接信号线，供电走 C 板下排红/蓝轨 5V
 #define SERVO_CENTER_DEG 90.0f           // bearing=0 时的舵机脉宽角度 = 指向你
 #define SERVO_DEG_PER_BEARING 1.0f       // 1:1 指向；定稿值
 #define SERVO_SIGN (+1.0f)               // 转反了就改 -1.0f
-#define SERVO_MIN_DEG 20.0f              // 两端各留 20° 余量，别顶到机械限位
+#define SERVO_MIN_DEG 20.0f              // 两端各留 20° 余量，别顶到机械限位（换 MG996 后按实物重标）
 #define SERVO_MAX_DEG 160.0f
 ```
 
@@ -364,8 +378,9 @@ DOA 的触发门控是 **AFE 的 VAD**，而 VAD 只在语音处理分支里更�
 
 - C 板上排红轨只给两只圆屏的 `VCC`，**绝不能接 5V**
 - C 板上排蓝轨给两只圆屏的 `GND`
-- C 板下排橙轨是舵机专用 `5V`，现在还没接舵机，先保持空着
-- 以后接舵机时，再把 C 板上蓝轨和下蓝轨用一根 GND 线桥接；正极红轨和橙轨永远不要相连
+- C 板下排红/蓝轨是舵机专用 `5V`，由单独的 5V/3A 适配器供电
+- ★ 不要用跳线把上蓝轨和下蓝轨桥接：舵机地单独一根回 J3 底部 GND（星点接地），
+  避免舵机的大电流回流穿过眼睛的地；上红轨（3.3V）和下红轨（5V）永远不要相连
 
 如果 830 板的上排电源轨中间有断点，左右两段要分别补一根 3.3V，
 或者用短跳线把同一颜色的两段连起来；连接前先确认它们确实是同一电压。
@@ -455,7 +470,7 @@ esptool --chip esp32s3 -p /dev/ttyUSB0 -b 460800 write-flash 0x0 build/merged-bi
 ## 单眼调试（可选）
 
 当前正式固件已经启用双眼。若需要单独排查某一块屏，可临时把
-`EYE_RIGHT_ENABLED` 改成 `0`，只初始化左眼（当前布局 CS=GPIO13）。
+`EYE_RIGHT_ENABLED` 改成 `0`，只初始化左眼（当前布局 CS=GPIO17）。
 单眼阶段只接下面 7 根线，右眼的 CS 先不接。圆屏排针按实物从左到右是
 `RST / CS / DC / SDA / SCL / GND / VCC`（`SDA` 是 SPI 数据，`SCL` 是 SPI 时钟）：
 
@@ -467,11 +482,11 @@ esptool --chip esp32s3 -p /dev/ttyUSB0 -b 460800 write-flash 0x0 build/merged-bi
 | SDA / MOSI | GPIO47 |
 | RES / RST | GPIO40 |
 | DC | GPIO38 |
-| CS | GPIO13（左眼） |
+| CS | GPIO17（左眼） |
 | （无 BLK） | 7 针模块背光内部常亮 |
 
 左眼点亮、颜色和方向确认无误后，再把第二块屏接上：VCC/GND/SCL/SDA/RES/DC
-全部并联，只有 CS 接 GPIO14，然后把 `EYE_RIGHT_ENABLED` 改成 `1` 重新编译。
+全部并联，只有 CS 接 GPIO18，然后把 `EYE_RIGHT_ENABLED` 改成 `1` 重新编译。
 
 ## 换皮肤
 
