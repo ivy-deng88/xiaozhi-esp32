@@ -73,7 +73,14 @@
 // Debug: log the raw L/R mic RMS every ~3 s even when nobody is speaking, so
 // you can confirm the microphones carry signal before VAD/wake ever fires.
 // Set to 1 again if a mic dies or is re-wired; 0 keeps the idle log quiet.
-#define DUAL_MIC_LOG_IDLE_LEVEL 0
+#define DUAL_MIC_LOG_IDLE_LEVEL 1
+
+// Debug: on any 10 ms block whose samples reach ~88 % of full scale, dump the
+// raw I2S words (max one line per second, count per channel, first six L/R
+// pairs). Tells "two mics fighting for one slot" (words pinned at
+// 7ffffxxx/80000xxx), "slot floating" (random words, VDD or a cold joint) and
+// "slot phase slipped" (L == R) apart. Turn back to 0 after the fix.
+#define DUAL_MIC_LOG_RAW_DIAG 1
 
 // I2S mic pins moved to the lower left header, next to the C board.
 #define AUDIO_I2S_MIC_GPIO_WS GPIO_NUM_10

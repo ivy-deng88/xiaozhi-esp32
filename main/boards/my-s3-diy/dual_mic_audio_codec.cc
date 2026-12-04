@@ -1,12 +1,15 @@
-#include "dual_mic_audio_codec.h"
-
+// config.h first: it carries DUAL_MIC_LOG_RAW_DIAG, and the header only falls
+// back to the default when the build did not define it.
 #include "config.h"
+
+#include "dual_mic_audio_codec.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -547,6 +550,94 @@ int DualMicAudioCodec::Write(const int16_t* data, int samples) {
     return bytes_written / sizeof(int32_t);
 }
 
+#if DUAL_MIC_LOG_RAW_DIAG
+// Called from the 10 ms audio input task, so it stays a single cheap pass over
+// the block and dumps at most one line per second.
+//
+// Measured with the two mics swapped between the same pair of slots: `mal` (the
+// trailing byte, i.e. the eight clocks after the 24 data bits, where the
+// INMP441 releases SD) and the +524288 rail both followed the microphone, not
+// the slot, while `same` stayed 0 and the healthy microphone read `mal=0`. A
+// healthy INMP441 leaves that trailing byte at 0x00 every frame; a non-zero
+// count means the device driving that slot is releasing SD late or leaking.
+// The frames printed below start two samples before the first railed one, so a
+// single glitched frame can be told apart from a run.
+void DualMicAudioCodec::ScanRawForDiagnostics(int frames) {
+    constexpr int32_t kSaturation = 0x70000;  // ~88 % of 24-bit full scale
+    int32_t peak_l = 0;
+    int32_t peak_r = 0;
+    int sat_l = 0;
+    int sat_r = 0;
+    int same = 0;
+    int malformed_l = 0;
+    int malformed_r = 0;
+    int first_l = -1;
+    int first_r = -1;
+    for (int i = 0; i < frames; ++i) {
+        const int32_t raw_l = read_buffer_[i * 2];
+        const int32_t raw_r = read_buffer_[i * 2 + 1];
+        const int32_t l = raw_l >> 12;
+        const int32_t r = raw_r >> 12;
+        const int32_t abs_l = l < 0 ? -l : l;
+        const int32_t abs_r = r < 0 ? -r : r;
+        if (abs_l > peak_l) {
+            peak_l = abs_l;
+        }
+        if (abs_r > peak_r) {
+            peak_r = abs_r;
+        }
+        if (abs_l > kSaturation) {
+            ++sat_l;
+            if (first_l < 0) {
+                first_l = i;
+            }
+        }
+        if (abs_r > kSaturation) {
+            ++sat_r;
+            if (first_r < 0) {
+                first_r = i;
+            }
+        }
+        if (raw_l == raw_r) {
+            ++same;
+        }
+        if ((raw_l & 0xFF) != 0) {
+            ++malformed_l;
+        }
+        if ((raw_r & 0xFF) != 0) {
+            ++malformed_r;
+        }
+    }
+    if (sat_l == 0 && sat_r == 0) {
+        return;
+    }
+    const TickType_t now = xTaskGetTickCount();
+    if (last_raw_diag_ticks_ != 0 && now - last_raw_diag_ticks_ < pdMS_TO_TICKS(1000)) {
+        return;
+    }
+    last_raw_diag_ticks_ = now;
+
+    char line[256];
+    int n = snprintf(line, sizeof(line),
+                     "raw sat L=%d R=%d at %d %d/%d mal L=%d R=%d peak L=%d R=%d same=%d |", sat_l,
+                     sat_r, first_l, first_r, frames, malformed_l, malformed_r, (int)peak_l,
+                     (int)peak_r, same);
+    const int focus = first_l >= 0 ? first_l : first_r;
+    int start = focus - 2;
+    if (start < 0) {
+        start = 0;
+    }
+    if (start > frames - 6) {
+        start = frames > 6 ? frames - 6 : 0;
+    }
+    for (int i = start; i < frames && i < start + 6 && n < (int)sizeof(line) - 20; ++i) {
+        n += snprintf(line + n, sizeof(line) - n, " %08x/%08x", (unsigned)read_buffer_[i * 2],
+                      (unsigned)read_buffer_[i * 2 + 1]);
+    }
+    ESP_LOGW(TAG, "%s", line);
+}
+#endif
+
 int DualMicAudioCodec::Read(int16_t* dest, int samples) {
     constexpr uint32_t kReadTimeoutMs = 200;
     if (dest == nullptr || samples <= 0 || samples > kMaxFrames) {
@@ -571,6 +662,9 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
         --discard_reads_;
         return 0;
     }
+#if DUAL_MIC_LOG_RAW_DIAG
+    ScanRawForDiagnostics(frames);
+#endif
     auto clamp_i16 = [](float value) -> int16_t {
         return value > INT16_MAX ? INT16_MAX : (value < -INT16_MAX ? -INT16_MAX : (int16_t)value);
     };
@@ -608,12 +702,16 @@ void DualMicAudioCodec::EnableInput(bool enable) {
     }
     if (enable) {
         ESP_ERROR_CHECK(i2s_channel_enable(rx_handle_));
-        // Drop the first handful of reads. INMP441 regulators settle over a
-        // few ms and the shared clock lines are unstable until they do; the
-        // first frames read back an enormous transient (observed once as
-        // L=82116 R=20559 against a ~250 baseline) that reaches the AFE and
-        // stops the wake word from firing.
-        discard_reads_ = 5;
+        // Drop the first reads. INMP441 regulators settle over a few ms and the
+        // shared clock lines are unstable until they do; the first frames read
+        // back an enormous transient that reaches the AFE and stops the wake
+        // word from firing. 5 reads (50 ms) measured too short, and so did 30
+        // (300 ms): with the raw dump enabled, the block 70 ms after
+        // i2s_channel_enable() still had 73 of 160 frames railed on one channel
+        // (peak 489855 of 524287) with both channels pinned, and the block
+        // 320 ms after it still read ac=17833 against a ~300 baseline. 50 reads
+        // give the pair 500 ms.
+        discard_reads_ = 50;
     } else {
         ESP_ERROR_CHECK(i2s_channel_disable(rx_handle_));
     }

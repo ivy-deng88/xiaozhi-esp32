@@ -14,6 +14,12 @@
 #include <cmath>
 #include <mutex>
 
+// config.h enables this while chasing the intermittent left-channel burst; the
+// header stays usable stand-alone by defaulting it off.
+#ifndef DUAL_MIC_LOG_RAW_DIAG
+#define DUAL_MIC_LOG_RAW_DIAG 0
+#endif
+
 // 2nd-order Butterworth biquad (RBJ cookbook) applied per channel to the DOA
 // copy only, never to the mono ASR path.
 struct DoaBiquad {
@@ -203,6 +209,10 @@ private:
     int32_t doa_buffer_[kMaxSlots] = {0};
     DoaBandPass doa_band_left_;
     DoaBandPass doa_band_right_;
+#if DUAL_MIC_LOG_RAW_DIAG
+    void ScanRawForDiagnostics(int frames);
+    TickType_t last_raw_diag_ticks_ = 0;
+#endif
 };
 
 #endif  // _MY_S3_DIY_DUAL_MIC_AUDIO_CODEC_H_
