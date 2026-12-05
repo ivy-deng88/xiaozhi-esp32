@@ -83,7 +83,24 @@ void ServoPanner::SetAngle(float servo_deg) {
     WritePulse(pulse_us);
 }
 
+void ServoPanner::SetAngleRaw(float servo_deg) {
+    // No [min_deg_, max_deg_] clamp and no deadband: the calibration tools need
+    // to step 1 deg at a time and to reach past the configured limits in order
+    // to find where the horn actually stops. Only the electrical range is kept
+    // as a guard, because 0..180 deg is 500..2500 us and anything outside that
+    // is a malformed frame to most analog servos.
+    const float deg = std::max(0.0f, std::min(180.0f, servo_deg));
+    primed_ = true;
+    angle_.store(deg);
+
+    const float span = 180.0f;
+    const int pulse =
+        kMinPulseUs + (int)lroundf((deg / span) * (kMaxPulseUs - kMinPulseUs));
+    WritePulse(pulse);
+}
+
 void ServoPanner::WritePulse(int pulse_us) {
+    pulse_us_.store(pulse_us);
     const uint32_t duty =
         (uint32_t)((int64_t)pulse_us * kDutyMax / kPeriodUs);
     // ledc_set_duty_and_update() would be the thread-safe option, but it routes

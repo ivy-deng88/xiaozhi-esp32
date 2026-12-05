@@ -199,8 +199,13 @@
 // Drop to 0.8 only if the horn visibly hunts on the real robot.
 #define SERVO_DEG_PER_BEARING 1.0f
 #define SERVO_SIGN (+1.0f)  // flip to -1.0f if the horn pans the wrong way
-#define SERVO_MIN_DEG 20.0f  // keep a margin so the horn never hits its stops
-#define SERVO_MAX_DEG 160.0f
+// Start narrow and widen only after calibration (see README, MCP tools).
+// 30/150 deg maps to 833/2167 us, inside the 900..2100 us that some MG996
+// samples accept. The previous 20/160 maps to 722/2278 us: on such a unit the
+// horn sits against the internal stop, stalls at ~2 A, buzzes and heats up.
+// Walk the horn to its real stops with self.servo.set_angle / sweep first.
+#define SERVO_MIN_DEG 30.0f
+#define SERVO_MAX_DEG 150.0f
 
 #if SERVO_ENABLED && !EYE_USE_RIGHT_HEADER
 #error "SERVO_PWM_PIN (GPIO39) collides with VOLUME_DOWN_BUTTON_GPIO in the left-header layout"

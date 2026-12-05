@@ -28,7 +28,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 
 #include <memory>
 
@@ -49,6 +51,16 @@ private:
     // a single-mic codec if DUAL_MIC_ENABLED were flipped off.
     DualMicAudioCodec* dual_mic_codec_ = nullptr;
     std::unique_ptr<ServoPanner> servo_;
+
+    // Calibration override. While servo_manual_ is set the pan task stops
+    // following the DOA and just holds servo_manual_deg_; self.servo.release
+    // hands control back. A sweep advances that angle by servo_step_ on each
+    // 100 ms task tick, so a sweep never blocks the MCP task.
+    std::atomic<bool> servo_manual_{false};
+    std::atomic<float> servo_manual_deg_{SERVO_CENTER_DEG};
+    std::atomic<bool> servo_sweep_{false};
+    std::atomic<float> servo_sweep_to_{0.0f};
+    std::atomic<float> servo_step_{0.0f};
 
     // ---------------------------------------------------------------- OLED
 
@@ -280,22 +292,116 @@ private:
         // Let Wi-Fi / AFE / audio bring-up finish before forcing the codec.
         vTaskDelay(pdMS_TO_TICKS(3000));
         float last_bearing = NAN;  // force one write on the first tick
+        float last_manual = NAN;   // same, for the calibration path
         for (;;) {
-#if DUAL_MIC_ENABLED
-            if (dual_mic_codec_ != nullptr && servo_ != nullptr) {
-                // Only write when the target actually moved. Rewriting the same
-                // pulse 10 times a second keeps the SG90 comparing its position
-                // against the command continuously, which is what hums and
-                // buzzes once the horn already sits at the target angle.
-                const float bearing = dual_mic_codec_->GetLockedAngle();
-                if (isnan(last_bearing) || fabsf(bearing - last_bearing) > 0.0f) {
-                    servo_->SetBearing(bearing);
-                    last_bearing = bearing;
+            if (servo_ != nullptr && servo_manual_.load()) {
+                // Calibration mode: hold / advance the manual angle and leave
+                // the DOA path alone until self.servo.release.
+                float target = servo_manual_deg_.load();
+                if (servo_sweep_.load()) {
+                    const float step = servo_step_.load();
+                    const float to = servo_sweep_to_.load();
+                    // Land exactly on the endpoint instead of overshooting it.
+                    if ((step > 0.0f && target + step >= to) ||
+                        (step < 0.0f && target + step <= to)) {
+                        target = to;
+                        servo_sweep_.store(false);
+                    } else {
+                        target += step;
+                    }
+                    servo_manual_deg_.store(target);
                 }
-            }
+                // Same rule as the DOA path: rewrite only on change. Repeating
+                // the identical pulse 10x/s makes an analog servo hunt inside
+                // its deadband, and that buzz is exactly the signal this
+                // calibration is listening for.
+                if (isnan(last_manual) || fabsf(target - last_manual) > 0.0f) {
+                    servo_->SetAngleRaw(target);
+                    last_manual = target;
+                }
+                // Force one bearing write once control returns, so the horn does
+                // not wait for the bearing to change before moving back.
+                last_bearing = NAN;
+            } else {
+#if DUAL_MIC_ENABLED
+                if (dual_mic_codec_ != nullptr && servo_ != nullptr) {
+                    // Only write when the target actually moved. Rewriting the
+                    // same pulse 10 times a second keeps an analog servo
+                    // comparing its position against the command continuously,
+                    // which is what hums and buzzes once the horn already sits
+                    // at the target angle.
+                    const float bearing = dual_mic_codec_->GetLockedAngle();
+                    if (isnan(last_bearing) || fabsf(bearing - last_bearing) > 0.0f) {
+                        servo_->SetBearing(bearing);
+                        last_bearing = bearing;
+                    }
+                }
 #endif
+            }
             vTaskDelay(pdMS_TO_TICKS(100));
         }
+    }
+
+    void RegisterServoTools() {
+        auto& mcp_server = McpServer::GetInstance();
+
+        mcp_server.AddTool(
+            "self.servo.set_angle",
+            "标定用：把转头舵机转到指定角度（0~180），绕过硬限位和死区。调用后自动跟随暂停，"
+            "直到 self.servo.release。★ 从小角度开始，听到嗡嗡声或齿轮顶住就立刻往回收。",
+            PropertyList({Property("deg", kPropertyTypeInteger, 0, 180)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                if (servo_ == nullptr) {
+                    return std::string("servo disabled");
+                }
+                const float deg = (float)properties["deg"].value<int>();
+                servo_sweep_.store(false);
+                servo_manual_deg_.store(deg);
+                servo_manual_.store(true);
+                // Write now so the reply does not lag by one task tick.
+                servo_->SetAngleRaw(deg);
+                char buf[80];
+                snprintf(buf, sizeof(buf), "deg=%.1f pulse=%dus (manual, DOA paused)",
+                         servo_->angle(), servo_->pulse_us());
+                return std::string(buf);
+            });
+
+        mcp_server.AddTool(
+            "self.servo.sweep",
+            "标定用：从 from 到 to 每 100ms 走 step 度，用来找机械限位。扫完停在 to，"
+            "不会自动交还，需要 self.servo.release。",
+            PropertyList({
+                Property("from", kPropertyTypeInteger, 0, 180),
+                Property("to", kPropertyTypeInteger, 0, 180),
+                Property("step", kPropertyTypeInteger, 1, 10),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                if (servo_ == nullptr) {
+                    return std::string("servo disabled");
+                }
+                const float from = (float)properties["from"].value<int>();
+                const float to = (float)properties["to"].value<int>();
+                const int step = properties["step"].value<int>();
+                const float dir = (to >= from) ? (float)step : -(float)step;
+                servo_manual_deg_.store(from);
+                servo_sweep_to_.store(to);
+                servo_step_.store(dir);
+                servo_manual_.store(true);
+                servo_sweep_.store(true);
+                servo_->SetAngleRaw(from);
+                char buf[80];
+                snprintf(buf, sizeof(buf), "sweep %.0f -> %.0f, %.0f deg / 100ms", from, to,
+                         dir);
+                return std::string(buf);
+            });
+
+        mcp_server.AddTool("self.servo.release",
+                           "结束标定，把转头舵机交还给声源定位（DOA）。", PropertyList(),
+                           [this](const PropertyList&) -> ReturnValue {
+                               servo_sweep_.store(false);
+                               servo_manual_.store(false);
+                               return std::string("servo released to DOA");
+                           });
     }
 
     void InitializeServo() {
@@ -331,6 +437,7 @@ public:
         InitializeButtons();
 #if SERVO_ENABLED
         InitializeServo();
+        RegisterServoTools();
 #endif
         ESP_LOGI(TAG, "my-s3-diy board ready");
     }
