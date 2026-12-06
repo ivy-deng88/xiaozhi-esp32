@@ -30,12 +30,18 @@
 #define DUAL_MIC_DISTANCE_MM 130
 
 // Gain applied only to the left channel of the DOA copy (the mono ASR path is
-// never scaled). The two INMP441 boards are not equally sensitive: with the
-// left channel at unity it reads ~2.7x quieter than the right one, so every
-// window tripped the L/R level-ratio gate and DOA stayed suppressed. 3.0 was
-// measured to balance the pair - verify with the "mic idle ac L=.. R=.." log
-// line and retune only if that ratio drifts away from ~1.0.
-#define DUAL_MIC_LEFT_GAIN 3.0f
+// never scaled). The two INMP441 boards are not equally sensitive.
+//
+// History: 3.0 was measured when the original left mic was weak. After that
+// mic was replaced the pair reads L/R ~= 1.4 at unity, but 3.0 stayed in, so
+// every window landed at ratio 3.0-4.3 and blew straight past kMaxRmsRatio
+// (2.5) - DOA reported "suppressed reason=ratio" on every single utterance
+// even when conf reached 0.91. 0.7 = 1/1.45 balances the pair again.
+//
+// Verify with the "mic idle ac L=.. R=.." line: that log prints the DOA copy,
+// i.e. already multiplied by this gain, so raw L = logged L / gain. Raw L/R
+// should sit near 1.0 (anywhere under 2.0 keeps the ratio gate happy).
+#define DUAL_MIC_LEFT_GAIN 0.7f
 
 // Which stereo slot feeds the mono ASR / wake-word path:
 //   0 = left mic, 1 = right mic, 2 = average of both.
