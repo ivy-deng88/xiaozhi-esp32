@@ -66,14 +66,23 @@
 //
 // DOA_BEARING_OFFSET_DEG rotates the zero so that the seat you call "straight
 // in front of me" reads 0. It calibrates the mic bar being mounted at an angle
-// relative to that seat. Measured 2026-11-30 with the user fixed at three
-// seats: left 0 deg, centre +31 deg, right +70 deg in the raw frame, so the
-// zero sits half way between the two extremes: -((0 + 70) / 2) = -35.
-// Calibration recipe: read med at the left and right extremes, then set this
-// to -(left + right) / 2 and re-check that the centre seat lands near 0.
-// Better still, rotate the C board so the bar is square to your seat and put
-// this back to 0 - then the numbers are true bearings.
-#define DOA_BEARING_OFFSET_DEG (-35.0f)
+// relative to that seat.
+//
+// 2026-11-30: three seats measured at left 0 deg, centre +31, right +70 in the
+// raw frame, so the zero sat half way: -((0 + 70) / 2) = -35.
+//
+// 2026-12-06 recalibration, after the left mic was replaced and
+// DUAL_MIC_LEFT_GAIN went 3.0 -> 0.7: only the centre seat was measured, 18
+// accepted samples over three phrases, median -25.5 / mean -24.8 (spread
+// -15..-29, which is the +-7 deg a 160 ms window gives at 9.45 deg per lag).
+// Offset therefore becomes -35 - (-25) = -10; left/right then read about
+// -35 / +28.
+//
+// Recipe: stand where you want 0, read the median raw over 2-3 phrases, then
+// set this to old_offset - raw. Better still, rotate the C board so the bar is
+// square to your seat and put this back to 0 - then the numbers are true
+// bearings.
+#define DOA_BEARING_OFFSET_DEG (-10.0f)
 #define DOA_BEARING_SIGN (+1.0f)
 
 // Debug: log the raw L/R mic RMS every ~3 s even when nobody is speaking, so
