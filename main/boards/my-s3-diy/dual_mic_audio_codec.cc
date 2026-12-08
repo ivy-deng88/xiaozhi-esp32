@@ -28,8 +28,32 @@ constexpr float kRadToDeg = 180.0f / kPi;
 constexpr float kMinConfidence = 0.55f;
 constexpr float kMinRms = 40.0f;
 constexpr float kMaxRmsRatio = 2.5f;
-constexpr int kMinValidRuns = 5;
+// 3, not 5. Full duplex means the user can start talking while the assistant
+// is still speaking, and the head is expected to turn as they start. Five
+// consecutive valid windows is 800 ms, and one window at conf 0.52 in the
+// middle restarts the count: the log showed 0.92 / 0.61 / 0.69 / 0.78 then
+// 0.52, i.e. four good windows thrown away, so the horn only moved about a
+// second after the user opened their mouth. Three windows is 480 ms and the
+// per-window confidence gate plus the median still reject the bad frames.
+constexpr int kMinValidRuns = 3;
 constexpr int kLogIntervalMs = 500;
+// While the amplifier is playing, both microphones hear the assistant's own
+// voice. The echo canceller does not remove it completely and what survives
+// still clears VAD and every DOA gate, so the correlator locks onto the speaker
+// and steers the pan towards it.
+//
+// Write() arms this counter and Read() drains it; a plain int is enough because
+// a value a few frames stale only keeps the DOA quiet a little longer, which is
+// the safe direction. Read() hands the worker 80 mic frames per call, so 2400
+// frames is 30 calls - about 300 ms, comfortably longer than the room decay
+// after the last playback frame.
+// 1200 frames is 75 ms of audio, i.e. about 150 ms of wall time at the rate
+// Read() drains it. 2400 was chosen to cover a long room decay, but it also
+// delays the head after every interruption: the user finishes a phrase over
+// the assistant's TTS and the correlator stays deaf for another 150-300 ms on
+// top of the lock's own confirmation time. The amplifier edge is already
+// covered by the dropped reads in EnableOutput(), so a shorter tail is enough.
+constexpr int kPlaybackSuppressFrames = 1200;
 // Distance the best peak must keep from any other local maximum. A talker in
 // a reverberant room produces several near-equal peaks; averaging those turns
 // the bearing into noise, so they are dropped instead of smoothed. The
@@ -143,6 +167,22 @@ void DualMicDoaProcessor::SetVoiceActive(bool active) {
     if (!active) {
         valid_count_ = 0;
     }
+}
+
+void DualMicDoaProcessor::InvalidateForPlayback() {
+    // Same reset as a fresh utterance, minus the target: the horn keeps the
+    // seat it already found while the speaker plays. Without dropping the
+    // measurement state the first windows after the playback would still be
+    // mixed with echo frames and the lock would land on whatever that mixture
+    // correlates with.
+    reset_window_.store(true);
+    valid_count_ = 0;
+    angle_history_count_ = 0;
+    angle_history_index_ = 0;
+    utterance_samples_ = 0;
+    median_angle_ = 0.0f;
+    smoothed_angle_ = 0.0f;
+    overshoot_runs_ = 0;
 }
 
 void DualMicDoaProcessor::Feed(const int32_t* interleaved, int slots) {
@@ -420,9 +460,22 @@ void DualMicDoaProcessor::Compute() {
                 // buzz and the small reverse twitch you saw. Floor the step at one
                 // deadband so a confirmed move lands in one jump, after which the
                 // deadband holds it still.
+                //
+                // The step also covers most of the remaining error. A flat
+                // 10 deg floor needed four confirmed hops to cross a 40 deg
+                // swing, and in realtime mode phrases arrive close together
+                // (barge-in), so lock_initialized_ never resets and the horn
+                // ended every phrase part-way: the log showed locked values
+                // pinned to -3.5 / 6.5 / 16.5 / 26.5, i.e. exact multiples of
+                // 10 deg away from the median, which with the 1.6 servo gain
+                // is up to 16 deg of visible pointing error. 0.8 x delta lands
+                // a 40 deg swing in two confirmed moves and a 12 deg one in a
+                // single move, while the deadband still holds it still
+                // afterwards.
                 const float slew = kLockSlewDegPerSec * dt_s;
-                const float step =
-                    std::min(fabsf(delta), std::max(slew, kLockMinStepDeg));
+                const float reach = std::max(std::max(slew, kLockMinStepDeg),
+                                             fabsf(delta) * 0.8f);
+                const float step = std::min(fabsf(delta), reach);
                 locked_angle_.store(current + (delta > 0.0f ? step : -step));
                 last_lock_ticks_ = now;
                 overshoot_runs_ = 0;
@@ -468,9 +521,9 @@ DualMicAudioCodec::DualMicAudioCodec(int input_sample_rate, int output_sample_ra
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
     // Keep the proven mono ASR path; DOA uses the raw stereo pair internally.
-    input_channels_ = 1;
+    input_channels_ = DUAL_MIC_PLAYBACK_REFERENCE ? 2 : 1;
     output_channels_ = 1;
-    input_reference_ = false;
+    input_reference_ = DUAL_MIC_PLAYBACK_REFERENCE != 0;
 
     i2s_chan_config_t chan_cfg = {
         .id = XIAOZHI_I2S_PORT(0),
@@ -531,9 +584,14 @@ DualMicAudioCodec::DualMicAudioCodec(int input_sample_rate, int output_sample_ra
     doa_band_left_.Init(static_cast<float>(input_sample_rate_));
     doa_band_right_.Init(static_cast<float>(input_sample_rate_));
     doa_.Init(input_sample_rate_, mic_distance_mm);
+    // Reserve the playback reference ring regardless of the switch: a late
+    // allocation inside the audio task is not acceptable. 4k frames is about
+    // 256 ms of reference at 16 kHz.
+    ref_buffer_.assign(kRefBufferFrames, 0);
     ESP_LOGI(TAG,
-             "Dual-mic codec ready (mono ASR + stereo DOA, L/R on GPIO%d, left_gain=%.1f)",
-             (int)mic_din, left_gain_);
+             "Dual-mic codec ready (mono ASR + stereo DOA, L/R on GPIO%d, left_gain=%.1f, "
+             "playback_ref=%d)",
+             (int)mic_din, left_gain_, input_reference_ ? 1 : 0);
 }
 
 DualMicAudioCodec::~DualMicAudioCodec() {
@@ -557,7 +615,64 @@ int DualMicAudioCodec::Write(const int16_t* data, int samples) {
     size_t bytes_written;
     ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t),
                                       &bytes_written, portMAX_DELAY));
+    if (input_reference_) {
+        StorePlaybackReference(data, samples);
+    }
+    // Anything already queued for the correlator came from before this write,
+    // so the transition into playback is the moment to drop it.
+    if (!doa_suppressing_) {
+        doa_suppressing_ = true;
+        doa_.InvalidateForPlayback();
+    }
+    if (doa_playback_frames_ < kPlaybackSuppressFrames) {
+        doa_playback_frames_ = kPlaybackSuppressFrames;
+    }
     return bytes_written / sizeof(int32_t);
+}
+
+void DualMicAudioCodec::StorePlaybackReference(const int16_t* data, int samples) {
+    // The speaker runs at the output rate and the mics at the input rate; the
+    // AFE wants the reference at the mic rate. Linear interpolation is enough:
+    // the reference only has to let the echo canceller recognise what it just
+    // played, it never reaches the listener.
+    //
+    // Positions are counted in OUTPUT-rate samples and are absolute, so the
+    // resampling phase survives across Write() calls instead of restarting at
+    // every frame, which would drift the reference away from the mic that
+    // recorded the same playback.
+    const double step = (double)output_sample_rate_ / (double)input_sample_rate_;
+    for (int i = 0; i < samples; ++i) {
+        const double interval_end = (double)(ref_in_count_ + 1);
+        // Emit every output sample whose source position falls inside the
+        // interval [ref_in_count_, interval_end), which is exactly the pair
+        // (ref_last_, data[i]) available at this point.
+        while (ref_out_pos_ < interval_end) {
+            const double frac = ref_out_pos_ - (double)ref_in_count_;
+            const double value = ref_last_ + (data[i] - ref_last_) * frac;
+            ref_buffer_[ref_write_] = (int16_t)std::lround(value);
+            ref_write_ = (ref_write_ + 1) % kRefBufferFrames;
+            if (ref_read_ == ref_write_) {
+                // Overflow: drop the oldest frame. The ring stays aligned by
+                // draining from the read side, so no explicit reset is needed.
+                ref_read_ = (ref_read_ + 1) % kRefBufferFrames;
+            }
+            ref_out_pos_ += step;
+        }
+        ref_last_ = data[i];
+        ++ref_in_count_;
+    }
+}
+
+int16_t DualMicAudioCodec::PopPlaybackReference() {
+    if (ref_read_ != ref_write_) {
+        int16_t value = ref_buffer_[ref_read_];
+        ref_read_ = (ref_read_ + 1) % kRefBufferFrames;
+        return value;
+    }
+    // The read side asks for more frames than the write side produced (the two
+    // I2S clocks are independent), so hold the last level rather than feeding
+    // the AEC a stream of zeros, which would look like a burst of dropouts.
+    return ref_last_;
 }
 
 #if DUAL_MIC_LOG_RAW_DIAG
@@ -656,8 +771,14 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
 
     // The hardware I2S RX is always stereo. The upper layer asks for mono
     // frames, so read two slots per requested frame and keep the stereo pair
-    // only for the DOA worker.
-    const int read_slots = samples * 2;
+    // only for the DOA worker. With a playback reference the layout handed up
+    // is interleaved [mic, reference] instead, so the request maps to half as
+    // many mic frames.
+    const int mic_frames = input_reference_ ? samples / 2 : samples;
+    if (mic_frames <= 0 || mic_frames > kMaxFrames) {
+        return 0;
+    }
+    const int read_slots = mic_frames * 2;
     size_t bytes_read;
     if (i2s_channel_read(rx_handle_, read_buffer_, read_slots * sizeof(int32_t), &bytes_read,
                          kReadTimeoutMs) != ESP_OK) {
@@ -667,8 +788,9 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
     const int got_slots = bytes_read / sizeof(int32_t);
     const int frames = got_slots / 2;
     if (discard_reads_ > 0) {
-        // Mic settling transient right after i2s_channel_enable(); throw the
-        // buffer away instead of handing it to the AFE or the DOA worker.
+        // Mic settling transient right after i2s_channel_enable(), and the same
+        // shape on the amplifier edge that EnableOutput() arms this for. Throw
+        // the buffer away instead of handing it to the AFE or the DOA worker.
         --discard_reads_;
         return 0;
     }
@@ -693,15 +815,36 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
             static_cast<int32_t>(doa_band_left_.Process(static_cast<float>(raw_left) * left_gain_));
         doa_buffer_[i * 2 + 1] =
             static_cast<int32_t>(doa_band_right_.Process(static_cast<float>(raw_right)));
+        const int16_t mono =
 #if DUAL_MIC_MONO_CHANNEL == 0
-        dest[i] = clamp_i16(static_cast<float>(raw_left) * left_gain_);
+            clamp_i16(static_cast<float>(raw_left) * left_gain_);
 #elif DUAL_MIC_MONO_CHANNEL == 1
-        dest[i] = clamp_i16(static_cast<float>(raw_right));
+            clamp_i16(static_cast<float>(raw_right));
 #else
-        dest[i] = clamp_i16(0.5f * (static_cast<float>(raw_left) + static_cast<float>(raw_right)));
+            clamp_i16(0.5f * (static_cast<float>(raw_left) + static_cast<float>(raw_right)));
 #endif
+        if (input_reference_) {
+            dest[i * 2] = mono;
+            dest[i * 2 + 1] = PopPlaybackReference();
+        } else {
+            dest[i] = mono;
+        }
     }
-    doa_.Feed(doa_buffer_, frames * 2);
+    // See Write(): frames recorded while the amplifier is playing are the echo,
+    // not the talker. Drop them instead of letting the correlator relock onto
+    // its own speaker, and let the latch decay so a fresh utterance is accepted
+    // again once the playback stops (a few tens of ms of tail after the last
+    // frame is enough to cover the room decay).
+    if (doa_playback_frames_ > 0) {
+        doa_playback_frames_ -= frames;
+        if (doa_playback_frames_ <= 0) {
+            // The tail expired, so the next frame is real speech again and the
+            // next transition into playback must invalidate the window anew.
+            doa_suppressing_ = false;
+        }
+    } else {
+        doa_.Feed(doa_buffer_, frames * 2);
+    }
     return frames;
 }
 
@@ -737,6 +880,19 @@ void DualMicAudioCodec::EnableOutput(bool enable) {
         ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
     } else {
         ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+    }
+    // The amp starts and stops with the device state, and each of those edges
+    // couples into the mic pair over the shared ground: the speaker lines run
+    // close to the mic header on the C board. Measured 2026-12-03 as a burst of
+    // frames with one channel saturating against a near-silent partner
+    // (rms=114730/281, rms=66951/297), confidence 0.02-0.06 and delay pinned at
+    // +-6.06 samples. Those frames are not a bearing, they are the transient.
+    //
+    // Drop the same handful of reads EnableInput() drops, so the edge itself
+    // never reaches the correlator. The burst is shorter than the 300 ms
+    // playback suppression window, so this only has to cover the edge.
+    if (enable) {
+        discard_reads_ = 5;
     }
     AudioCodec::EnableOutput(enable);
 }

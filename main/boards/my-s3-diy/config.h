@@ -51,6 +51,22 @@
 // back to 2 (average) once both microphones are verified clean.
 #define DUAL_MIC_MONO_CHANNEL 1
 
+// Full-duplex echo reference. The hardware is simplex (mic on I2S1, speaker on
+// I2S0), so the AFE echo canceller gets a software reference: Write() keeps
+// what it just played to the speaker, resamples it to the input rate, and
+// Read() returns interleaved [mic, reference] frames. That is what lets the
+// device keep listening while the assistant talks, i.e. barge-in.
+//
+// Must stay a compile-time decision: input_channels_ feeds the AFE input format
+// ("MR"), which is fixed when the engine is created, and it also sizes the
+// AudioService input resampler.
+//
+// 2026-12-03 it had to be parked at 0: the left mic channel was intermittently
+// railing to full scale (idle log ac L=109 -> 99940 -> 125 -> 99829), which
+// killed the DOA level-ratio gate. That mic has since been replaced and the pair
+// now reads L/R ~= 1.1-1.3 at unity, so the reference is back on.
+#define DUAL_MIC_PLAYBACK_REFERENCE 1
+
 // Bearing frame used by the logs, the DOA target lock and the pan servo.
 //
 // The two mics sit left/right, so the 0 deg axis is the line through the

@@ -12,7 +12,9 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <mutex>
+#include <vector>
 
 // config.h enables this while chasing the intermittent left-channel burst; the
 // header stays usable stand-alone by defaulting it off.
@@ -117,6 +119,18 @@ public:
     void Deinit();
     void Feed(const int32_t* interleaved, int slots);
     void SetVoiceActive(bool active);
+    /**
+     * Declare that the frames about to arrive are playback echo, not speech.
+     *
+     * The windows fed during the suppression hold no talker, so the next real
+     * utterance must not be compared against them: without this the first
+     * Compute() of a fresh phrase mixes suppressed and live frames, and the
+     * lock lands on whatever the mixture happens to correlate.
+     *
+     * Only the measurements are dropped; the locked target survives, so the
+     * horn holds the seat it already found.
+     */
+    void InvalidateForPlayback();
     float GetLockedAngle() const { return locked_angle_.load(); }
 
 private:
@@ -208,12 +222,39 @@ protected:
     void SetVoiceActivity(bool active) override;
 
 private:
+    void StorePlaybackReference(const int16_t* data, int samples);
+    int16_t PopPlaybackReference();
+
     static constexpr int kMaxFrames = 512;
     static constexpr int kMaxSlots = kMaxFrames * 2;
+    // Playback reference ring, used only when a software echo reference is
+    // enabled. 24 kHz output is resampled into 16 kHz input frames, so the two
+    // I2S clocks drift against each other and the ring is drained by the read
+    // side instead of assuming a 1:1 write/read ratio.
+    static constexpr int kRefBufferFrames = 4096;
 
     std::mutex data_if_mutex_;
     DualMicDoaProcessor doa_;
     float left_gain_ = 1.0f;
+    // Frames of DOA to discard after the last playback write. Written by
+    // Write() (output task) and consumed by Read() (input task).
+    int doa_playback_frames_ = 0;
+    // True while the latch above is held, so the entry into playback (the
+    // transition, not each frame) triggers exactly one window invalidation.
+    bool doa_suppressing_ = false;
+    // Software playback reference for the AFE echo canceller. The board is
+    // simplex in hardware (mic on I2S1, speaker on I2S0), so the reference is
+    // whatever Write() just pushed to the speaker, resampled to the input rate.
+    // ref_in_count_ counts output-rate samples already consumed and
+    // ref_out_pos_ is the next source position to emit, both absolute, so the
+    // resampling phase survives across Write() calls: 24 kHz -> 16 kHz is not
+    // an integer ratio per frame.
+    double ref_out_pos_ = 0.0;
+    int64_t ref_in_count_ = 0;
+    int ref_last_ = 0;
+    std::vector<int16_t> ref_buffer_;
+    int ref_write_ = 0;
+    int ref_read_ = 0;
     // Set by EnableInput(). An INMP441 emits a large transient while its
     // internal regulator settles after the shared SCK/WS lines start, which
     // used to reach the AFE on the first frame after enable and break wake-up.

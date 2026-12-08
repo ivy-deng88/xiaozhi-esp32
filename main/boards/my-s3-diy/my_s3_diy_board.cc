@@ -325,15 +325,26 @@ private:
             } else {
 #if DUAL_MIC_ENABLED
                 if (dual_mic_codec_ != nullptr && servo_ != nullptr) {
-                    // Only write when the target actually moved. Rewriting the
-                    // same pulse 10 times a second keeps an analog servo
-                    // comparing its position against the command continuously,
-                    // which is what hums and buzzes once the horn already sits
-                    // at the target angle.
-                    const float bearing = dual_mic_codec_->GetLockedAngle();
-                    if (isnan(last_bearing) || fabsf(bearing - last_bearing) > 0.0f) {
-                        servo_->SetBearing(bearing);
-                        last_bearing = bearing;
+                    // The echo canceller does not remove the playback
+                    // completely, and whatever survives it in the mic pair
+                    // still satisfies VAD and the DOA gates. Steering on that
+                    // means the head turns towards its own speaker, which reads
+                    // as the robot looking at itself while it talks. Hold the
+                    // last target for the whole playback instead: a
+                    // conversation only moves the head when the user is
+                    // actually the one talking.
+                    const DeviceState state = Application::GetInstance().GetDeviceState();
+                    if (state != kDeviceStateSpeaking) {
+                        // Only write when the target actually moved. Rewriting
+                        // the same pulse 10 times a second keeps an analog servo
+                        // comparing its position against the command
+                        // continuously, which is what hums and buzzes once the
+                        // horn already sits at the target angle.
+                        const float bearing = dual_mic_codec_->GetLockedAngle();
+                        if (isnan(last_bearing) || fabsf(bearing - last_bearing) > 0.0f) {
+                            servo_->SetBearing(bearing);
+                            last_bearing = bearing;
+                        }
                     }
                 }
 #endif
