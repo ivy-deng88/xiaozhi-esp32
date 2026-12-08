@@ -159,6 +159,14 @@ private:
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     uint32_t audio_send_fail_count_ = 0;
     int clock_ticks_ = 0;
+    // Playback counter sampled when Speaking was entered, and when that was.
+    // In realtime mode the server can send "tts stop" before any Opus frame has
+    // arrived; accepting it drops the device out of Speaking while the reply's
+    // sentences are still streaming, and the listen-start that follows makes
+    // the server cancel the audio. The result is text on the display and
+    // silence from the speaker for the rest of the session.
+    uint32_t speaking_playback_mark_ = 0;
+    uint32_t speaking_since_ms_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 
 

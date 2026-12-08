@@ -142,7 +142,26 @@ public:
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
 
+    /**
+     * Drop uplink frames the local VAD calls silence.
+     *
+     * Realtime mode keeps the microphone open while the server streams TTS so the
+     * user can talk over it, but the echo canceller leaves a residue that a
+     * server-side VAD reads as speech and interrupts on. Enabling the gate
+     * during playback means only frames the device itself considers speech are
+     * uploaded, which keeps full-duplex interruption working for real speech.
+     */
+    void SetUplinkVadGate(bool enabled) { vad_gate_uplink_ = enabled; }
+
     void SetCallbacks(AudioServiceCallbacks& callbacks);
+
+    /**
+     * Frames handed to the speaker so far. Application uses it to tell "the
+     * server said the reply is over" from "the reply never reached us at all":
+     * a tts stop that arrives with this counter unchanged since Speaking began
+     * is premature.
+     */
+    uint32_t GetPlaybackCount() const { return debug_statistics_.playback_count; }
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
@@ -203,6 +222,7 @@ private:
 
     bool audio_engine_initialized_ = false;
     bool voice_detected_ = false;
+    bool vad_gate_uplink_ = false;
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else

@@ -313,6 +313,17 @@ void Application::Run() {
                          (unsigned)audio_send_fail_count_);
             }
 
+            // Realtime fallback: a Speaking turn that never receives one audio
+            // frame is either a text-only reply or a lost stream. Without this
+            // the state machine sits in Speaking, the uplink gate stays on and
+            // the next phrase is never answered.
+            if (GetDeviceState() == kDeviceStateSpeaking &&
+                audio_service_.GetPlaybackCount() == speaking_playback_mark_ &&
+                (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - speaking_since_ms_ > 3000) {
+                ESP_LOGW(TAG, "no audio 3 s into Speaking, falling back to listening");
+                SetDeviceState(kDeviceStateListening);
+            }
+
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
                 SystemInfo::PrintHeapStats();
@@ -621,6 +632,14 @@ void Application::InitializeProtocol() {
 
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        // Realtime mode keeps the uplink running while the server streams TTS,
+        // so encoded frames can still be sitting in the send queue when the
+        // server closes the session (the goodbye in the log arrives a few
+        // hundred ms after the last spoken sentence). Leaving them there
+        // raises MAIN_EVENT_SEND_AUDIO with a null UDP channel, which logs
+        // SendAudio failed and drops them anyway.
+        while (audio_service_.PopPacketFromSendQueue()) {
+        }
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
@@ -684,6 +703,23 @@ void Application::InitializeProtocol() {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
+                        // A stop that arrives before a single frame has been
+                        // played is not the end of this reply. In realtime mode
+                        // the server emits start/stop around the turn while the
+                        // sentences are still streaming, and accepting that stop
+                        // left the device in Listening: the listen-start that
+                        // follows made the server drop the Opus stream, so the
+                        // display kept printing sentences while the speaker went
+                        // silent until the next reboot.
+                        const uint32_t now_ms =
+                            (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+                        if (audio_service_.GetPlaybackCount() == speaking_playback_mark_ &&
+                            now_ms - speaking_since_ms_ < 2000) {
+                            ESP_LOGW(TAG,
+                                     "ignoring premature tts stop (no audio played, %u ms in)",
+                                     (unsigned)(now_ms - speaking_since_ms_));
+                            return;
+                        }
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
@@ -716,10 +752,24 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                // Full-duplex interrupt: while the server is streaming TTS the
+                // uplink stays open in realtime mode, so the server keeps
+                // transcribing whatever the user says over the playback. The
+                // first transcription of that speech is the user talking over
+                // the assistant, so stop playing and let the server answer.
+                // Auto-stop and manual-stop modes never upload while speaking,
+                // so this only fires in realtime mode. The mode is read inside
+                // the scheduled lambda, because this callback runs on the
+                // protocol thread and the mode belongs to the main task.
+                Schedule([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
+                    if (listening_mode_ == kListeningModeRealtime &&
+                        GetDeviceState() == kDeviceStateSpeaking) {
+                        ESP_LOGI(TAG, "Interrupting playback: user spoke during TTS");
+                        AbortSpeaking(kAbortReasonNone);
+                    }
                 });
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
@@ -1073,6 +1123,7 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
+            audio_service_.SetUplinkVadGate(false);
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1082,6 +1133,9 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
+            // Playback is over, so the residue gate installed on entering
+            // Speaking no longer applies and every frame must be uploaded.
+            audio_service_.SetUplinkVadGate(false);
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1100,11 +1154,22 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
+            // Sample the playback counter on entry: the premature-stop guard
+            // and the no-audio fallback below both compare against it.
+            speaking_playback_mark_ = audio_service_.GetPlaybackCount();
+            speaking_since_ms_ = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            } else {
+                // Realtime keeps the uplink open so the user can talk over the
+                // playback, but the echo canceller leaves a residue that a
+                // server-side VAD reads as speech and interrupts on. Upload
+                // only what the local VAD calls speech; that residue is exactly
+                // what a local VAD does not call speech.
+                audio_service_.SetUplinkVadGate(true);
             }
             audio_service_.ResetDecoder();
             break;

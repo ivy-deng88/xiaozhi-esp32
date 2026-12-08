@@ -85,6 +85,11 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+        // See SetUplinkVadGate(): frames the local VAD calls silence are not
+        // uploaded, so echo residue cannot be transcribed as an interruption.
+        if (vad_gate_uplink_ && !voice_detected_) {
+            return;
+        }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
     audio_engine_->OnVadStateChange([this](bool speaking) {
