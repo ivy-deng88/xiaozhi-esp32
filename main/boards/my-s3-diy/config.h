@@ -222,6 +222,19 @@
 #define SERVO_MIN_DEG 30.0f
 #define SERVO_MAX_DEG 150.0f
 
+// Calibration aid. 1 = park the horn at SERVO_CENTER_DEG and do NOT start the
+// DOA follower, so the horn can be seated on the spline squarely while the
+// robot stays put. Set back to 0 for normal operation.
+//
+// Procedure: set to 1 -> flash -> the horn sits still at 90 deg -> take the
+// horn off, power-cycle and put it back on pointing straight ahead (MG996 is a
+// 25T spline, so one tooth is 14.4 deg) -> set back to 0 -> flash again.
+//
+// If the horn instead keeps turning slowly forever, this is a continuous
+// rotation servo, not a 180 deg one: 1500 us means "stop" there and it will
+// never hold an angle.
+#define SERVO_PARK_AT_CENTER 0
+
 #if SERVO_ENABLED && !EYE_USE_RIGHT_HEADER
 #error "SERVO_PWM_PIN (GPIO39) collides with VOLUME_DOWN_BUTTON_GPIO in the left-header layout"
 #endif

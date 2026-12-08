@@ -408,6 +408,13 @@ private:
         servo_ = std::make_unique<ServoPanner>(SERVO_PWM_PIN, SERVO_CENTER_DEG,
                                                SERVO_DEG_PER_BEARING, SERVO_SIGN,
                                                SERVO_MIN_DEG, SERVO_MAX_DEG);
+#if SERVO_PARK_AT_CENTER
+        // The constructor already wrote SERVO_CENTER_DEG. Leave the follower
+        // task off so nothing moves while the horn is being seated.
+        ESP_LOGW(TAG, "SERVO_PARK_AT_CENTER: horn held at %.0f deg, DOA follower disabled",
+                 (float)SERVO_CENTER_DEG);
+        return;
+#endif
         if (xTaskCreatePinnedToCore(ServoTaskEntry, "servo_pan", 3072, this, 1, nullptr, 0) !=
             pdPASS) {
             ESP_LOGE(TAG, "Failed to start servo task");
