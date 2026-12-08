@@ -121,6 +121,7 @@ void DualMicDoaProcessor::SetVoiceActive(bool active) {
         reset_window_.store(true);
         angle_history_count_ = 0;
         angle_history_index_ = 0;
+        utterance_samples_ = 0;
         // Drop the previous utterance's centre estimate as well. Otherwise the
         // log shows the old median (and the old smoothed value) for the first
         // few hundred ms of a new phrase, which reads like a sudden jump to the
@@ -347,7 +348,16 @@ void DualMicDoaProcessor::Compute() {
         angle = ToBearingFrame(asinf(sin_theta) * kRadToDeg);
         smoothed_angle_ += (angle - smoothed_angle_) * 0.35f;
 
-        if (confidence > kLockConfidence && rms_ratio < kLockMaxRatio) {
+        // Stop feeding the history once it is full. Later windows of the same
+        // phrase read a few degrees closer to 0 every time (the 160 ms window
+        // picks up more reverb, and reverb is diffuse), so a continuously
+        // updated median made the horn turn out correctly and then creep ~20
+        // deg back while the talker stood still. Freezing on the first
+        // kAngleHistorySize accepted windows keeps the lock on the onset, which
+        // is the least reverberant part of the phrase.
+        if (confidence > kLockConfidence && rms_ratio < kLockMaxRatio &&
+            utterance_samples_ < kAngleHistorySize) {
+            ++utterance_samples_;
             angle_history_[angle_history_index_] = angle;
             angle_history_index_ = (angle_history_index_ + 1) % kAngleHistorySize;
             if (angle_history_count_ < kAngleHistorySize) {

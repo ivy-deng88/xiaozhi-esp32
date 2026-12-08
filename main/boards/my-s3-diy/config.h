@@ -212,7 +212,13 @@
 // talker; the bearing lock's 5 deg deadband and 20 deg/s slew limit already
 // remove most of that, so the horn drifts over smoothly instead of jittering.
 // Drop to 0.8 only if the horn visibly hunts on the real robot.
-#define SERVO_DEG_PER_BEARING 1.0f
+// 1.6, not 1.0. The DOA under-reads in this room: a talker standing at endfire
+// (90 deg to the mic axis) reached only 3.70 of the 6.06 sample maximum, i.e.
+// the reported bearing is roughly 60% of the truth, and every other position
+// undershot by a similar factor. Rather than fight the correlator, the mapping
+// is scaled so that the horn lands on the talker; re-check at three positions
+// and trim this if the head still falls short (higher) or overshoots (lower).
+#define SERVO_DEG_PER_BEARING 1.6f
 #define SERVO_SIGN (+1.0f)  // flip to -1.0f if the horn pans the wrong way
 // Start narrow and widen only after calibration (see README, MCP tools).
 // 30/150 deg maps to 833/2167 us, inside the 900..2100 us that some MG996
@@ -222,18 +228,14 @@
 #define SERVO_MIN_DEG 30.0f
 #define SERVO_MAX_DEG 150.0f
 
-// Calibration aid. 1 = park the horn at SERVO_CENTER_DEG and do NOT start the
-// DOA follower, so the horn can be seated on the spline squarely while the
-// robot stays put. Set back to 0 for normal operation.
+// Seating the horn needs no special mode: on every power-up the code writes
+// SERVO_CENTER_DEG once and the follower only moves when the DOA produces a
+// locked bearing, i.e. when somebody speaks. So "power-cycle, stay quiet, seat
+// the horn on the spline" is enough - and it stays put for as long as you stay
+// quiet. (MG996 is a 25T spline, so one tooth is 14.4 deg.)
 //
-// Procedure: set to 1 -> flash -> the horn sits still at 90 deg -> take the
-// horn off, power-cycle and put it back on pointing straight ahead (MG996 is a
-// 25T spline, so one tooth is 14.4 deg) -> set back to 0 -> flash again.
-//
-// If the horn instead keeps turning slowly forever, this is a continuous
-// rotation servo, not a 180 deg one: 1500 us means "stop" there and it will
-// never hold an angle.
-#define SERVO_PARK_AT_CENTER 0
+// If the horn instead keeps turning slowly forever, the servo is a
+// continuous-rotation unit, not a 180 deg one: 1500 us means "stop" there.
 
 #if SERVO_ENABLED && !EYE_USE_RIGHT_HEADER
 #error "SERVO_PWM_PIN (GPIO39) collides with VOLUME_DOWN_BUTTON_GPIO in the left-header layout"

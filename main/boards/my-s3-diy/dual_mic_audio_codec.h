@@ -69,13 +69,15 @@ private:
 };
 
 // Speech band-pass in front of the correlator. Two effects matter here:
-//  - below ~500 Hz a room is one large coherent pressure field, so both mics
+//  - below ~900 Hz a room is one large coherent pressure field, so both mics
 //    see essentially the same waveform and the correlation peak collapses into
 //    a wide plateau around lag 0 (the "prom" values below 0.05 in the logs);
+//    that plateau also biases the argmax toward 0, which is why endfire read
+//    3.7 instead of 6.06 samples;
 //  - above the spatial aliasing frequency c/(2d) two mirrored bearings
 //    produce the same peak, so the delay no longer identifies a direction.
 //  - above ~3.5 kHz only hiss and sibilance remain, which adds jitter.
-// Keeping roughly 500 Hz - 3.5 kHz makes the peak narrow enough (about 5
+// Keeping roughly 900 Hz - 3.5 kHz makes the peak narrow enough (about 5
 // samples wide) that its position actually means a direction.
 struct DoaBandPass {
     void Init(float sample_rate) {
@@ -86,6 +88,13 @@ struct DoaBandPass {
     float Process(float x) { return low_.Process(high_.Process(x)); }
 
 private:
+    // 500 Hz. Raising this to 900 Hz on 2026-12-08 was tried to stop the peak
+    // being dragged toward lag 0 (an endfire talker read 3.70 samples instead
+    // of 6.06) and made it clearly worse: the same talker then read 0.27,
+    // i.e. straight ahead. Above 900 Hz the speech has too little energy and
+    // too few coherent cycles in a 160 ms window, so the peak widens instead of
+    // sharpening. The lag-0 pull has to be attacked elsewhere (see the
+    // calibration gain in config.h), not by narrowing the band.
     static constexpr float kHighPassHz = 500.0f;
     // Do not narrow this on spatial-aliasing grounds. c/(2d) for the 130 mm
     // bar is 1319 Hz, but cutting the band to 1.2 kHz was measured to be worse
@@ -161,6 +170,10 @@ private:
     float angle_history_[kAngleHistorySize] = {0};
     int angle_history_count_ = 0;
     int angle_history_index_ = 0;
+    // Accepted windows consumed by the history since this phrase started. The
+    // history stops accepting once it is full, so the lock reflects the start
+    // of the phrase instead of drifting with the reverb tail.
+    int utterance_samples_ = 0;
     TickType_t last_lock_ticks_ = 0;
     TickType_t last_silence_ticks_ = 0;
     bool lock_initialized_ = false;
