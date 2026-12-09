@@ -42,18 +42,20 @@ constexpr int kLogIntervalMs = 500;
 // still clears VAD and every DOA gate, so the correlator locks onto the speaker
 // and steers the pan towards it.
 //
-// Write() arms this counter and Read() drains it; a plain int is enough because
-// a value a few frames stale only keeps the DOA quiet a little longer, which is
-// the safe direction. Read() hands the worker 80 mic frames per call, so 2400
-// frames is 30 calls - about 300 ms, comfortably longer than the room decay
-// after the last playback frame.
-// 1200 frames is 75 ms of audio, i.e. about 150 ms of wall time at the rate
-// Read() drains it. 2400 was chosen to cover a long room decay, but it also
-// delays the head after every interruption: the user finishes a phrase over
-// the assistant's TTS and the correlator stays deaf for another 150-300 ms on
-// top of the lock's own confirmation time. The amplifier edge is already
-// covered by the dropped reads in EnableOutput(), so a shorter tail is enough.
-constexpr int kPlaybackSuppressFrames = 1200;
+// Write() arms this hold and Read() drains it, in MIC FRAMES, so the constant
+// below is a wall-clock tail: Read() blocks on I2S and therefore drains the
+// counter in real time at the input rate.
+//
+// Why 400 ms and not the old 1200 frames: the counter starts at the last
+// Write(), but the speaker keeps playing after that - the TX DMA holds
+// AUDIO_CODEC_DMA_DESC_NUM x AUDIO_CODEC_DMA_FRAME_NUM = 6 x 240 frames = 60 ms
+// at 24 kHz, and the room adds another 200-400 ms of decay. The old value
+// drained in roughly 75-150 ms of wall time, so the tail leaked through: the
+// 2026-12-09 log shows accepted frames with rms 5996/8639 and conf 0.91 about
+// 300 ms AFTER the state had already left `speaking`, i.e. the correlator was
+// reading the assistant's own voice box (which sits 20 cm from the array and is
+// 3-4x louder at the mics than the user) and the servo gate had already opened.
+constexpr int kPlaybackSuppressMs = 400;
 // Distance the best peak must keep from any other local maximum. A talker in
 // a reverberant room produces several near-equal peaks; averaging those turns
 // the bearing into noise, so they are dropped instead of smoothed. The
@@ -65,36 +67,29 @@ constexpr int kPlaybackSuppressFrames = 1200;
 constexpr float kMinPeakProminence = 0.15f;
 constexpr int kPeakRivalDistance = 4;
 
-// Servo-facing target lock: reject outliers, then move slowly toward the
-// median of recent valid bearings. Invalid windows hold the previous target.
+// Servo-facing target lock. Evidence arrives in independent ~120 ms blocks (see
+// the history block in Compute()); the decision is taken on the median of the
+// last kLockMedianBlocks blocks.
 // 0.62: stricter than kMinConfidence, because a sample that only just qualifies
 // still drags the target median. The 0.40..0.50 band is exactly where the bad
 // readings cluster.
 constexpr float kLockConfidence = 0.62f;
 constexpr float kLockMaxRatio = 2.0f;
-// 10 deg, not 5: a fixed talker reads +-5..10 deg of jitter (1 sample of a
-// 130 mm array at 16 kHz is 9.45 deg), and with the servo tracking 1:1 a 5 deg
-// deadband let that jitter through as a visible buzz. 10 deg still tracks a
-// walk across the front (the +-60 deg walk moves the target in steps of 20 deg
-// or more) while suppressing the standstill hum.
+// 8 deg. The deadband only has to cover the scatter of the *filtered* evidence,
+// which the 2026-12-09 logs put at +-3 deg once the three-block median is
+// applied (raw per-window spread inside one block was 2.9 deg).
 //
-// The deadband is also the minimum move size: see kLockMinStepDeg.
-constexpr float kLockDeadbandDeg = 10.0f;
-constexpr float kLockSlewDegPerSec = 12.0f;
-// Every confirmed move covers at least one deadband, even when the slew-rate
-// budget for the elapsed time is smaller. A 30 deg error taken as 16 bites of
-// 1.9 deg meant the pan task (100 ms beat) applied a fresh, larger position on
-// almost every tick, so the horn crept for 2.5 s and never settled - that
-// continuous creep was the buzz and the small reverse twitch. One deadband per
-// confirmed move settles the servo once, then the deadband holds it still.
-constexpr float kLockMinStepDeg = 10.0f;
-// Confirmations required before a move beyond the deadband is honoured. Each
-// Compute() runs on a fresh 160 ms window, so 2 runs need the same out-of-band
-// direction to persist for at least two windows before the horn follows it.
-constexpr int kLockConfirmRuns = 2;
-// A silence gap longer than this starts a new utterance: drop the previous
-// target lock so a short phrase is not dragged toward the old bearing.
-constexpr int kUtteranceGapMs = 1000;
+// History: 13 deg was tried when the lock took ONE median per phrase. That
+// median was the onset block, which under-reads by 3-6 deg, so a real 15 deg
+// turn showed up as 9.5 deg and sat just inside the deadband - the head only
+// turned on the second phrase. The fix was the block cadence, not a wider
+// deadband; a wider one would only make the horn coarser (8 deg x the 1.6
+// servo gain = 13 deg of horn per hop).
+constexpr float kLockDeadbandDeg = 8.0f;
+// When only two blocks are available they must agree within this much to be
+// used at all (their mean becomes the evidence). This is what stops a single
+// block from moving the horn while the rest of the window has not arrived yet.
+constexpr float kLockAgreeDeg = 8.0f;
 
 // Maps the raw array angle (0 = broadside, positive = right-hand mic side)
 // into the published bearing frame described in config.h.
@@ -123,8 +118,15 @@ void DualMicDoaProcessor::Init(int sample_rate, int mic_distance_mm) {
         return;
     }
     xTaskCreatePinnedToCore(TaskEntry, "doa_worker", 4096, this, 2, &task_, 1);
-    ESP_LOGI(TAG, "DOA worker ready: rate=%d dist=%dmm max_lag=%d", sample_rate_,
-             mic_distance_mm_, max_lag_);
+    // Print the two numbers the spacing sets, so a rebuild at a new distance can
+    // be checked against the arithmetic instead of being trusted: max_delay is
+    // the largest physically possible lag (the +-90 deg endfire limit) and
+    // deg_per_lag is the raw quantisation of one integer lag at broadside.
+    const float deg_per_lag =
+        asinf(std::min(1.0f, 1.0f / std::max(max_delay, 1e-3f))) * kRadToDeg;
+    ESP_LOGI(TAG,
+             "DOA worker ready: rate=%d dist=%dmm max_lag=%d max_delay=%.2f samples (%.1f deg/lag)",
+             sample_rate_, mic_distance_mm_, max_lag_, max_delay, deg_per_lag);
 }
 
 void DualMicDoaProcessor::Deinit() {
@@ -139,30 +141,24 @@ void DualMicDoaProcessor::Deinit() {
 }
 
 void DualMicDoaProcessor::SetVoiceActive(bool active) {
-    const TickType_t now = xTaskGetTickCount();
     const bool was_active = voice_active_.exchange(active);
     if (active && !was_active) {
         reset_window_.store(true);
         angle_history_count_ = 0;
         angle_history_index_ = 0;
-        utterance_samples_ = 0;
         // Drop the previous utterance's centre estimate as well. Otherwise the
-        // log shows the old median (and the old smoothed value) for the first
-        // few hundred ms of a new phrase, which reads like a sudden jump to the
-        // previous seat and back.
+        // log shows the old median for the first few hundred ms of a new phrase,
+        // which reads like a sudden jump to the previous seat and back.
         median_angle_ = 0.0f;
-        smoothed_angle_ = 0.0f;
-        // Never let a confirmation streak cross an utterance boundary: the next
-        // phrase must earn its own two windows before the horn moves again.
-        overshoot_runs_ = 0;
-        if (last_silence_ticks_ == 0 ||
-            (now - last_silence_ticks_) > pdMS_TO_TICKS(kUtteranceGapMs)) {
-            lock_initialized_ = false;
-        }
-    } else if (!active && was_active) {
-        // Remember when the silence began so the next speech onset can tell a
-        // brief pause inside one phrase from a genuinely new utterance.
-        last_silence_ticks_ = now;
+        // A new phrase is new evidence: let it be evaluated once.
+        utterance_evaluated_ = false;
+        // The previous target AND the block ring are deliberately kept. A pause
+        // longer than a second used to clear lock_initialized_, which made every
+        // new sentence jump the horn to that one phrase's median; and clearing
+        // the ring here would let one phrase's onset blocks decide the horn
+        // alone, which is exactly the per-phrase 12-36 deg jump the 2026-12-09
+        // log shows. Keeping the ring means a real move needs three new blocks
+        // (~600 ms) to win a five-way median.
     }
     if (!active) {
         valid_count_ = 0;
@@ -179,10 +175,13 @@ void DualMicDoaProcessor::InvalidateForPlayback() {
     valid_count_ = 0;
     angle_history_count_ = 0;
     angle_history_index_ = 0;
-    utterance_samples_ = 0;
     median_angle_ = 0.0f;
-    smoothed_angle_ = 0.0f;
-    overshoot_runs_ = 0;
+    utterance_evaluated_ = false;
+    // The block ring is deliberately NOT cleared here. It holds the talker's
+    // position from before the reply, which is exactly the prior the first
+    // phrase after the reply should be judged against; clearing it let that one
+    // phrase's onset blocks decide the horn alone, and the 2026-12-09 log shows
+    // phrase medians 12-36 deg apart at a fixed seat.
 }
 
 void DualMicDoaProcessor::Feed(const int32_t* interleaved, int slots) {
@@ -220,7 +219,6 @@ void DualMicDoaProcessor::Task() {
             window_count_ = 0;
             process_counter_ = 0;
             valid_count_ = 0;
-            last_lock_ticks_ = xTaskGetTickCount();
         }
         if (!voice_active_.load()) {
 #if DUAL_MIC_LOG_IDLE_LEVEL
@@ -382,26 +380,40 @@ void DualMicDoaProcessor::Compute() {
     const float usable_delay =
         std::max(-max_delay_samples, std::min(max_delay_samples, signed_delay));
 
-    float angle = smoothed_angle_;
+    // Always compute this window's own bearing, accepted or not, so the log's
+    // `raw` column means what the README says it means. It used to be left at
+    // smoothed_angle_ for rejected windows, which made the suppressed lines
+    // self-contradictory (e.g. delay=1.31 next to raw=-9.7: the delay says +6
+    // deg, the stale smoothed value said -9.7) and sent more than one debugging
+    // session down the wrong path.
+    const float sin_theta = usable_delay / max_delay_samples;
+    const float instant_angle = ToBearingFrame(asinf(sin_theta) * kRadToDeg);
     if (accepted) {
-        const float sin_theta = usable_delay / max_delay_samples;
-        angle = ToBearingFrame(asinf(sin_theta) * kRadToDeg);
-        smoothed_angle_ += (angle - smoothed_angle_) * 0.35f;
-
-        // Stop feeding the history once it is full. Later windows of the same
-        // phrase read a few degrees closer to 0 every time (the 160 ms window
-        // picks up more reverb, and reverb is diffuse), so a continuously
-        // updated median made the horn turn out correctly and then creep ~20
-        // deg back while the talker stood still. Freezing on the first
-        // kAngleHistorySize accepted windows keeps the lock on the onset, which
-        // is the least reverberant part of the phrase.
-        if (confidence > kLockConfidence && rms_ratio < kLockMaxRatio &&
-            utterance_samples_ < kAngleHistorySize) {
-            ++utterance_samples_;
-            angle_history_[angle_history_index_] = angle;
+        // A phrase is sampled in blocks of kAngleHistorySize accepted windows
+        // (~120 ms), and each completed block is evaluated once.
+        //
+        // It used to freeze on the FIRST block and never look again. The
+        // 2026-12-09 log shows why that is wrong: the onset block reads 3-6 deg
+        // closer to 0 than the rest of the same phrase (the correlation peak
+        // needs a few windows to settle onto the true lag), so the lock was
+        // built from the least accurate part of every phrase. Concretely, a
+        // talker who turned by ~15 deg produced med=-20.3 on the first phrase
+        // (only 9.5 deg from the lock, i.e. inside the deadband, no move) and
+        // -29.7 on the second, and the head only turned on the second phrase.
+        // Re-arming the evaluation every block gives a phrase a fresh,
+        // independent look instead of one look at its worst moment.
+        if (confidence > kLockConfidence && rms_ratio < kLockMaxRatio) {
+            angle_history_[angle_history_index_] = instant_angle;
             angle_history_index_ = (angle_history_index_ + 1) % kAngleHistorySize;
             if (angle_history_count_ < kAngleHistorySize) {
                 ++angle_history_count_;
+            } else if (angle_history_index_ == 0) {
+                // Only when the block has been completely replaced, i.e. every
+                // kAngleHistorySize accepted windows. Re-arming on every window
+                // would evaluate a window that still holds four samples of the
+                // previous block, so two consecutive evaluations would agree by
+                // construction and the confirmation would mean nothing again.
+                utterance_evaluated_ = false;
             }
         }
     }
@@ -419,68 +431,15 @@ void DualMicDoaProcessor::Compute() {
     }
 
     // Target lock: median of recent valid angles removes single-frame
-    // outliers, then a deadband and slew limit keep a future servo from
-    // chasing reflections. Invalid windows simply hold the previous target.
+    // outliers; a deadband plus a per-phrase confirmation keep a future servo
+    // from chasing reflections. Invalid windows simply hold the previous
+    // target.
     if (angle_history_count_ == kAngleHistorySize) {
         float median_samples[kAngleHistorySize];
         memcpy(median_samples, angle_history_, sizeof(median_samples));
         std::nth_element(median_samples, median_samples + kAngleHistorySize / 2,
                          median_samples + kAngleHistorySize);
-        const float median_angle = median_samples[kAngleHistorySize / 2];
-
-        if (!lock_initialized_) {
-            locked_angle_.store(median_angle);
-            lock_initialized_ = true;
-            last_lock_ticks_ = now;
-            overshoot_runs_ = 0;
-        } else {
-            const float current = locked_angle_.load();
-            const float delta = median_angle - current;
-            if (fabsf(delta) < kLockDeadbandDeg) {
-                // Inside the deadband the horn already points at the talker, so
-                // a fresh median there is jitter, not a move. Clear the streak
-                // instead of nudging, which is what stopped the reverse twitch.
-                overshoot_runs_ = 0;
-            } else if (++overshoot_runs_ < kLockConfirmRuns) {
-                // Beyond the deadband but not yet confirmed by enough
-                // consecutive windows: hold. A stationary talker on the left side
-                // of the array alternates between medians ~12 deg apart (one
-                // sample of a 130 mm bar is 9.45 deg), so a single window would
-                // move the horn toward a reading that the next window cancels.
-            } else {
-                float dt_s = static_cast<float>(now - last_lock_ticks_) *
-                             (portTICK_PERIOD_MS / 1000.0f);
-                if (dt_s <= 0.0f || dt_s > 0.5f) {
-                    dt_s = 0.04f;
-                }
-                // The slew budget alone is 1.9 deg per 160 ms window, so a 30 deg
-                // error became ~16 separate writes. The pan task (100 ms beat) then
-                // handed the servo a new, still-growing position on nearly every
-                // tick: the horn crept for seconds and never parked, which is the
-                // buzz and the small reverse twitch you saw. Floor the step at one
-                // deadband so a confirmed move lands in one jump, after which the
-                // deadband holds it still.
-                //
-                // The step also covers most of the remaining error. A flat
-                // 10 deg floor needed four confirmed hops to cross a 40 deg
-                // swing, and in realtime mode phrases arrive close together
-                // (barge-in), so lock_initialized_ never resets and the horn
-                // ended every phrase part-way: the log showed locked values
-                // pinned to -3.5 / 6.5 / 16.5 / 26.5, i.e. exact multiples of
-                // 10 deg away from the median, which with the 1.6 servo gain
-                // is up to 16 deg of visible pointing error. 0.8 x delta lands
-                // a 40 deg swing in two confirmed moves and a 12 deg one in a
-                // single move, while the deadband still holds it still
-                // afterwards.
-                const float slew = kLockSlewDegPerSec * dt_s;
-                const float reach = std::max(std::max(slew, kLockMinStepDeg),
-                                             fabsf(delta) * 0.8f);
-                const float step = std::min(fabsf(delta), reach);
-                locked_angle_.store(current + (delta > 0.0f ? step : -step));
-                last_lock_ticks_ = now;
-                overshoot_runs_ = 0;
-            }
-        }
+        UpdateTargetLock(median_samples[kAngleHistorySize / 2]);
     }
 
     if (now - last_log_ticks_ < pdMS_TO_TICKS(kLogIntervalMs)) {
@@ -492,7 +451,7 @@ void DualMicDoaProcessor::Compute() {
         ESP_LOGI(TAG,
                  "DOA angle=%.1f med=%.1f raw=%.1f delay=%.2f conf=%.2f prom=%.2f ratio=%.1f "
                  "dist=%dmm (+right)",
-                 locked, median_angle_, angle, usable_delay, confidence,
+                 locked, median_angle_, instant_angle, usable_delay, confidence,
                  confidence - rival, rms_ratio,
                  mic_distance_mm_);
     } else {
@@ -506,9 +465,72 @@ void DualMicDoaProcessor::Compute() {
         ESP_LOGI(TAG,
                  "DOA suppressed reason=%s hold=%.1f med=%.1f raw=%.1f delay=%.2f conf=%.2f "
                  "prom=%.2f rms=%.0f/%.0f ratio=%.1f dist=%dmm",
-                 reason, locked, median_angle_, angle, usable_delay, confidence,
+                 reason, locked, median_angle_, instant_angle, usable_delay, confidence,
                  confidence - rival, rms_l, rms_r, rms_ratio, mic_distance_mm_);
     }
+}
+
+void DualMicDoaProcessor::UpdateTargetLock(float median_angle) {
+    // ---- evidence: once per completed block of windows ----
+    // Compute() calls this on every 40 ms window, but only a completed block is
+    // worth acting on: two consecutive calls would read the same median and the
+    // "two confirmations" would confirm nothing (that was the bug that made the
+    // old kLockConfirmRuns useless). utterance_evaluated_ is cleared when the
+    // history block wraps, i.e. every kAngleHistorySize accepted windows.
+    if (utterance_evaluated_) {
+        return;
+    }
+    utterance_evaluated_ = true;
+
+    if (!lock_initialized_) {
+        locked_angle_.store(median_angle);
+        lock_initialized_ = true;
+        block_count_ = 0;
+        return;
+    }
+
+    // Push this block's median and decide on the last kLockMedianBlocks of them.
+    //
+    // Why a median of blocks and not "two blocks agree": the 2026-12-09 log
+    // shows a stationary talker producing block medians of -12.4, -14.6, -37.3,
+    // -18.6 in 1.5 s - the correlator hops between the lag-0 lobe and the true
+    // one, which is a measurement property of a 100 mm bar, not a bug. With the
+    // old ">= kLockJumpDeg moves immediately" shortcut that single -37 block
+    // swung the horn twice. A median over three blocks outvotes one bad block
+    // by construction, and it still turns on the second block of a real move
+    // (two new blocks out of three win the median).
+    block_median_[block_index_] = median_angle;
+    block_index_ = (block_index_ + 1) % kLockMedianBlocks;
+    if (block_count_ < kLockMedianBlocks) {
+        ++block_count_;
+    }
+    if (block_count_ < 2) {
+        return;
+    }
+
+    float evidence = 0.0f;
+    if (block_count_ == 2) {
+        // Two blocks: the median of two is their mean, but only worth using if
+        // they agree - otherwise one of them is the bad one and there is no
+        // third block yet to outvote it.
+        if (fabsf(block_median_[0] - block_median_[1]) >= kLockAgreeDeg) {
+            return;
+        }
+        evidence = 0.5f * (block_median_[0] + block_median_[1]);
+    } else {
+        float sorted[kLockMedianBlocks];
+        memcpy(sorted, block_median_, sizeof(sorted));
+        std::sort(sorted, sorted + kLockMedianBlocks);
+        evidence = sorted[kLockMedianBlocks / 2];
+    }
+
+    const float current = locked_angle_.load();
+    if (fabsf(evidence - current) < kLockDeadbandDeg) {
+        return;
+    }
+    // Land exactly on the evidence. A partial step (the old 0.8 x delta) left
+    // 3.7-6.7 deg behind, which the deadband then froze in place.
+    locked_angle_.store(evidence);
 }
 
 DualMicAudioCodec::DualMicAudioCodec(int input_sample_rate, int output_sample_rate,
@@ -524,6 +546,14 @@ DualMicAudioCodec::DualMicAudioCodec(int input_sample_rate, int output_sample_ra
     input_channels_ = DUAL_MIC_PLAYBACK_REFERENCE ? 2 : 1;
     output_channels_ = 1;
     input_reference_ = DUAL_MIC_PLAYBACK_REFERENCE != 0;
+    // Delay line in front of the reference ring; see DUAL_MIC_REF_DELAY_MS.
+    // Zero-filled, so a playback session starts with that much silence, which
+    // is exactly the DMA latency the speaker is still working through.
+    if (input_reference_ && DUAL_MIC_REF_DELAY_MS > 0) {
+        const size_t delay_frames =
+            (size_t)input_sample_rate_ * (size_t)DUAL_MIC_REF_DELAY_MS / 1000;
+        ref_delay_.assign(delay_frames, 0);
+    }
 
     i2s_chan_config_t chan_cfg = {
         .id = XIAOZHI_I2S_PORT(0),
@@ -615,17 +645,48 @@ int DualMicAudioCodec::Write(const int16_t* data, int samples) {
     size_t bytes_written;
     ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t),
                                       &bytes_written, portMAX_DELAY));
+#if DUAL_MIC_LOG_TX_LEVEL
+    // Diagnostic for "text on screen but the speaker is silent": it separates
+    // the three cases that look identical from the outside.
+    //   no TX line at all  -> nothing reaches the codec (decode/queue/state)
+    //   TX line, peak=0    -> real frames but all zero: volume 0 or a silent
+    //                         source, the amp is innocent
+    //   TX line, peak large-> the I2S stream is fine, look at the amp / wiring
+    // One line per second, so a whole reply costs a handful of lines.
+    {
+        static TickType_t last_tx_log = 0;
+        const TickType_t now_ticks = xTaskGetTickCount();
+        if (now_ticks - last_tx_log >= pdMS_TO_TICKS(1000)) {
+            last_tx_log = now_ticks;
+            int32_t peak = 0;
+            for (int i = 0; i < samples; ++i) {
+                const int32_t magnitude = buffer[i] < 0 ? -buffer[i] : buffer[i];
+                if (magnitude > peak) {
+                    peak = magnitude;
+                }
+            }
+            // "of" is the full scale AT THIS VOLUME (volume_factor x 32767), so
+            // peak/of reads directly as a percentage: 90 % is a healthy stream,
+            // a few percent means the amp gets almost nothing, 0 means silence.
+            ESP_LOGI(TAG, "TX %d samples, vol=%d, peak=%ld (of %ld)", samples, output_volume_,
+                     (long)peak, (long)((int64_t)volume_factor * 32767));
+        }
+    }
+#endif
     if (input_reference_) {
         StorePlaybackReference(data, samples);
     }
     // Anything already queued for the correlator came from before this write,
     // so the transition into playback is the moment to drop it.
-    if (!doa_suppressing_) {
-        doa_suppressing_ = true;
+    if (!doa_suppressing_.load()) {
+        doa_suppressing_.store(true);
         doa_.InvalidateForPlayback();
     }
-    if (doa_playback_frames_ < kPlaybackSuppressFrames) {
-        doa_playback_frames_ = kPlaybackSuppressFrames;
+    // Convert the wall-clock tail into mic frames: Read() blocks on I2S, so the
+    // counter drains in real time at the input rate.
+    const int suppress_frames = input_sample_rate_ * kPlaybackSuppressMs / 1000;
+    if (doa_playback_frames_ < suppress_frames) {
+        doa_playback_frames_ = suppress_frames;
     }
     return bytes_written / sizeof(int32_t);
 }
@@ -648,7 +709,19 @@ void DualMicAudioCodec::StorePlaybackReference(const int16_t* data, int samples)
         // (ref_last_, data[i]) available at this point.
         while (ref_out_pos_ < interval_end) {
             const double frac = ref_out_pos_ - (double)ref_in_count_;
-            const double value = ref_last_ + (data[i] - ref_last_) * frac;
+            double value = ref_last_ + (data[i] - ref_last_) * frac;
+            if (!ref_delay_.empty()) {
+                // Kept for other DMA geometries. my-s3-diy uses 0: the
+                // reference is stored after i2s_channel_write() has queued the
+                // whole chunk, so its first sample is about to play now. A
+                // 60 ms delay here fed the AEC the previous chunk while the
+                // mic heard the current one, leaving `AFE voice out rms` at
+                // 9000-19000 during TTS.
+                const size_t size = ref_delay_.size();
+                ref_delay_[ref_delay_pos_] = (int16_t)std::lround(value);
+                ref_delay_pos_ = (ref_delay_pos_ + 1) % size;
+                value = ref_delay_[ref_delay_pos_];  // size frames old
+            }
             ref_buffer_[ref_write_] = (int16_t)std::lround(value);
             ref_write_ = (ref_write_ + 1) % kRefBufferFrames;
             if (ref_read_ == ref_write_) {
@@ -833,14 +906,14 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
     // See Write(): frames recorded while the amplifier is playing are the echo,
     // not the talker. Drop them instead of letting the correlator relock onto
     // its own speaker, and let the latch decay so a fresh utterance is accepted
-    // again once the playback stops (a few tens of ms of tail after the last
-    // frame is enough to cover the room decay).
+    // again once the playback stops. The hold covers the TX DMA (6 x 240 frames
+    // = 60 ms at 24 kHz) plus the room decay; see kPlaybackSuppressMs.
     if (doa_playback_frames_ > 0) {
         doa_playback_frames_ -= frames;
         if (doa_playback_frames_ <= 0) {
             // The tail expired, so the next frame is real speech again and the
             // next transition into playback must invalidate the window anew.
-            doa_suppressing_ = false;
+            doa_suppressing_.store(false);
         }
     } else {
         doa_.Feed(doa_buffer_, frames * 2);
@@ -893,6 +966,11 @@ void DualMicAudioCodec::EnableOutput(bool enable) {
     // playback suppression window, so this only has to cover the edge.
     if (enable) {
         discard_reads_ = 5;
+        // Start the reference delay line from silence: it must not carry the
+        // tail of the previous playback, which would be 60 ms of audio the
+        // canceller tries to subtract from a silent speaker.
+        std::fill(ref_delay_.begin(), ref_delay_.end(), (int16_t)0);
+        ref_delay_pos_ = 0;
     }
     AudioCodec::EnableOutput(enable);
 }

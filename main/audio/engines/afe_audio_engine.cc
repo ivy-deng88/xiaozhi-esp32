@@ -125,15 +125,27 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 
     char* vad_model_name =
         models_ == nullptr ? nullptr : esp_srmodel_filter(models_, ESP_VADN_PREFIX, nullptr);
+#if CONFIG_USE_LOW_COST_DEVICE_AEC
+    ESP_LOGI(TAG, "AFE/AEC mode: low-cost");
+#else
+    ESP_LOGI(TAG, "AFE/AEC mode: high-perf");
+#endif
+#if CONFIG_USE_LOW_COST_DEVICE_AEC
+    constexpr auto kAfeMode = AFE_MODE_LOW_COST;
+    constexpr auto kAecMode = AEC_MODE_FD_LOW_COST;
+#else
+    constexpr auto kAfeMode = AFE_MODE_HIGH_PERF;
+    constexpr auto kAecMode = AEC_MODE_FD_HIGH_PERF;
+#endif
     afe_config_t* afe_config =
-        afe_config_init(input_format.c_str(), models_, AFE_TYPE_FD, AFE_MODE_LOW_COST);
+        afe_config_init(input_format.c_str(), models_, AFE_TYPE_FD, kAfeMode);
     if (afe_config == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE configuration");
         return false;
     }
 
     afe_config->aec_init = codec_->input_reference();
-    afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
+    afe_config->aec_mode = kAecMode;
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;

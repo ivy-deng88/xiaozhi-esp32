@@ -98,11 +98,16 @@ private:
     // sharpening. The lag-0 pull has to be attacked elsewhere (see the
     // calibration gain in config.h), not by narrowing the band.
     static constexpr float kHighPassHz = 500.0f;
-    // Do not narrow this on spatial-aliasing grounds. c/(2d) for the 130 mm
-    // bar is 1319 Hz, but cutting the band to 1.2 kHz was measured to be worse
-    // than the aliasing it removes: 160 ms then holds too few coherent cycles,
-    // the peak turns into a wide plateau and the lag runs away across a single
-    // utterance (delay swinging 1.8 <-> 6.0, i.e. bearing 41 deg <-> 17 deg).
+    // Do not narrow this on spatial-aliasing grounds. c/(2d) is 1319 Hz on the
+    // 130 mm bar and 1715 Hz on the 100 mm one, but cutting the band to 1.2 kHz
+    // was measured to be worse than the aliasing it removes: 160 ms then holds
+    // too few coherent cycles, the peak turns into a wide plateau and the lag
+    // runs away across a single utterance (delay swinging 1.8 <-> 6.0, i.e.
+    // bearing 41 deg <-> 17 deg). The criterion that actually applies to
+    // lag-axis cross-correlation is c/d (3430 Hz at 100 mm), because a sidelobe
+    // only becomes a rival peak inside the search window once 1/f < d/c: the
+    // shorter bar pushes that threshold UP, so 3.5 kHz is now almost free of
+    // in-window rivals and there is even less reason to narrow it.
     // 3.5 kHz is the bandwidth DOA_BEARING_OFFSET_DEG was calibrated at.
     static constexpr float kLowPassHz = 3500.0f;
 
@@ -139,17 +144,38 @@ private:
     // already ~20 KB of internal RAM.
     static constexpr int kQueueLength = 16;
     // 160 ms @ 16 kHz. Twice the window collects ~3 dB more of the coherent
-    // talker component, which matters because the 130 mm bar only spans 6.06
-    // samples at 16 kHz (1 sample = 9.5 deg), so the correlation peak is easy
-    // to lose in room noise.
+    // talker component, which matters because the bar only spans a few samples
+    // at 16 kHz - 6.06 on the old 130 mm bar, 4.67 on the 100 mm one, where
+    // 1 sample = 12.3 deg - so the correlation peak is easy to lose in room
+    // noise. The 100 mm bar has less slack than this constant was tuned on;
+    // 3200 (200 ms) is the next thing to try if `prom` reads low across the
+    // board, at the cost of a slower first turn and more reverb in the window.
     static constexpr int kWindowFrames = 2560;
     static constexpr int kMaxLag = 16;
-    // 5, not 7. With 7 samples the median is the 4th of the sorted window, so a
-    // single stale reading still shifts it, and the sliding window keeps that
-    // reading alive long enough to drag the target back for a frame or two -
-    // the servo showed it as a small reverse twitch. 5 samples put the median
-    // in the middle of a 3-1-1 split, so one outlier cannot move it at all.
-    static constexpr int kAngleHistorySize = 5;
+    // One block = this many accepted windows. 3, not 5.
+    //
+    // 5 made a block 200 ms, so the five-block median needed 25 accepted windows
+    // (~1 s of good frames). A barge-in phrase is shorter than that: the
+    // 2026-12-09 log shows a 1 s interruption producing a single block, so the
+    // head never moved even though the reading had already flipped from +25 to
+    // -9. With 3 windows a block is 120 ms and the same five-block decision
+    // lands in ~600 ms - 40 % faster with the same outlier rejection, because
+    // one bad block still has to be a bad 3-window median AND win 3 of 5.
+    static constexpr int kAngleHistorySize = 3;
+
+    // Blocks that must agree before the servo target moves. Five blocks of
+    // kAngleHistorySize windows = 15 accepted windows = about 600 ms of speech,
+    // so one short phrase cannot move the horn on its own: three new blocks are
+    // needed to win a five-way median.
+    //
+    // The 2026-12-09 log is the reason. Within one phrase the delay is stable to
+    // +-0.3 sample (+-4 deg), but between phrases it moves by 1-3 samples
+    // (12-36 deg): the 100 mm bar's correlation main lobe is ~5.3 samples wide
+    // (set by the 3 kHz passband) inside a +-4.67 sample search window, so its
+    // flat top leaves the argmax free to land anywhere on it. Both readings pass
+    // conf and prom, so no per-frame quality gate can tell them apart; only time
+    // can.
+    static constexpr int kLockMedianBlocks = 5;
 
     // 32-bit on purpose: the left channel is scaled up by DUAL_MIC_LEFT_GAIN and
     // a 16-bit intermediate would clip hard on loud speech, destroying the
@@ -163,6 +189,21 @@ private:
     static void TaskEntry(void* arg);
     void Task();
     void Compute();
+    /**
+     * Feed one block's centre estimate (the median of the last
+     * kAngleHistorySize accepted windows) into the servo target.
+     *
+     * Blocks are disjoint and arrive about every 120 ms of speech, so a phrase
+     * gets several independent looks instead of one at its onset - the onset
+     * block under-reads by 3-6 deg, which is what made a real 15 deg turn look
+     * like 9.5 deg and hide inside the deadband.
+     *
+     * The decision uses the median of the last kLockMedianBlocks block medians,
+     * so a single block that hopped to the wrong correlation lobe is outvoted
+     * instead of swinging the horn. A real move still lands about 400 ms into
+     * the first phrase, because two new blocks win the median of three.
+     */
+    void UpdateTargetLock(float median_angle);
 
     QueueHandle_t queue_ = nullptr;
     TaskHandle_t task_ = nullptr;
@@ -177,22 +218,27 @@ private:
     int process_counter_ = 0;
     TickType_t last_log_ticks_ = 0;
     TickType_t last_idle_log_ticks_ = 0;
-    float smoothed_angle_ = 0.0f;
+    // (the old smoothed_angle_ IIR was removed: the log prints the per-window
+    // value and the lock smooths over blocks, so nothing read it any more)
     uint32_t dropped_frames_ = 0;
     int valid_count_ = 0;
 
+    // Sliding window of the last kAngleHistorySize accepted bearings. A block
+    // is complete every time the write index wraps, which is when the lock gets
+    // a fresh look (about every 200 ms of speech).
     float angle_history_[kAngleHistorySize] = {0};
     int angle_history_count_ = 0;
     int angle_history_index_ = 0;
-    // Accepted windows consumed by the history since this phrase started. The
-    // history stops accepting once it is full, so the lock reflects the start
-    // of the phrase instead of drifting with the reverb tail.
-    int utterance_samples_ = 0;
-    TickType_t last_lock_ticks_ = 0;
-    TickType_t last_silence_ticks_ = 0;
     bool lock_initialized_ = false;
-    // Consecutive windows whose median agreed on moving past the deadband.
-    int overshoot_runs_ = 0;
+    // True once the current block has been fed to UpdateTargetLock. Without it
+    // the same block would be evaluated on every 40 ms window.
+    bool utterance_evaluated_ = false;
+    // Ring of the last kLockMedianBlocks block medians. The decision uses their
+    // median, so one block that hopped to the wrong correlation lobe cannot
+    // swing the horn on its own.
+    float block_median_[kLockMedianBlocks] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    int block_index_ = 0;
+    int block_count_ = 0;
     std::atomic<float> locked_angle_{0.0f};
     float median_angle_ = 0.0f;  // median of the recent accepted angles (this utterance)
 
@@ -213,6 +259,17 @@ public:
     ~DualMicAudioCodec() override;
 
     float GetLockedAngle() const { return doa_.GetLockedAngle(); }
+    /**
+     * True while the frames reaching the correlator are (or may still be) the
+     * assistant's own playback.
+     *
+     * The pan task uses this on top of the device state: the state leaves
+     * `speaking` as soon as the server stops sending TTS, but the TX DMA and the
+     * room keep the speaker audible for another 200-400 ms, and the mics sit
+     * 20 cm from it - measured 3-4x louder than the user. Without this gate the
+     * head turns towards its own speaker after every reply.
+     */
+    bool IsPlaybackSuppressing() const { return doa_suppressing_.load(); }
 
 protected:
     int Write(const int16_t* data, int samples) override;
@@ -241,7 +298,9 @@ private:
     int doa_playback_frames_ = 0;
     // True while the latch above is held, so the entry into playback (the
     // transition, not each frame) triggers exactly one window invalidation.
-    bool doa_suppressing_ = false;
+    // Atomic: armed by Write() on the output task, cleared by Read() on the
+    // input task, and polled by the servo task through IsPlaybackSuppressing().
+    std::atomic<bool> doa_suppressing_{false};
     // Software playback reference for the AFE echo canceller. The board is
     // simplex in hardware (mic on I2S1, speaker on I2S0), so the reference is
     // whatever Write() just pushed to the speaker, resampled to the input rate.
@@ -252,6 +311,12 @@ private:
     double ref_out_pos_ = 0.0;
     int64_t ref_in_count_ = 0;
     int ref_last_ = 0;
+    // Fixed delay between "Write() returned" and "the speaker actually plays
+    // it", in frames at the input rate (DUAL_MIC_REF_DELAY_MS). Empty when the
+    // delay is configured to 0. A circular buffer of exactly that length, so
+    // the sample leaving it is the one written one delay-length ago.
+    std::vector<int16_t> ref_delay_;
+    size_t ref_delay_pos_ = 0;
     std::vector<int16_t> ref_buffer_;
     int ref_write_ = 0;
     int ref_read_ = 0;

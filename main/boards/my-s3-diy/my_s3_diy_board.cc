@@ -333,8 +333,18 @@ private:
                     // last target for the whole playback instead: a
                     // conversation only moves the head when the user is
                     // actually the one talking.
-                    const DeviceState state = Application::GetInstance().GetDeviceState();
-                    if (state != kDeviceStateSpeaking) {
+                    //
+                    // The gate is the codec's playback latch, NOT the device
+                    // state. The state was the original gate, but it is not a
+                    // reliable proxy for "the speaker is quiet": after an abort
+                    // the client can sit in Speaking waiting for a `tts stop`
+                    // that never arrives, and the 2026-12-09 log shows exactly
+                    // that - four seconds of Speaking with no audio playing,
+                    // during which the head was frozen even though the DOA had
+                    // fresh bearings. The latch is set by Write() and decays
+                    // 400 ms after the last frame, so it tracks the speaker
+                    // itself.
+                    if (!dual_mic_codec_->IsPlaybackSuppressing()) {
                         // Only write when the target actually moved. Rewriting
                         // the same pulse 10 times a second keeps an analog servo
                         // comparing its position against the command

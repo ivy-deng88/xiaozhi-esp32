@@ -1086,6 +1086,15 @@ config USE_DEVICE_AEC
     help
         To work properly, device-side AEC requires a clean output reference path from the speaker signal and physical acoustic isolation between the microphone and speaker.
 
+config USE_LOW_COST_DEVICE_AEC
+    bool "Use low-cost AFE/AEC mode"
+    default n
+    depends on USE_DEVICE_AEC
+    help
+        Select AFE_MODE_LOW_COST and AEC_MODE_FD_LOW_COST instead of the high
+        performance modes. Use this when the high performance AEC leaves
+        speaker echo in the uplink on a weak reference path.
+
 config USE_SERVER_AEC
     bool "Enable Server-Side AEC (Unstable)"
     default n

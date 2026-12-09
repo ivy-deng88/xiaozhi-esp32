@@ -13,7 +13,8 @@
 
 // Route the eye SPI bundle from the right-hand header so the wires can run
 // along the right edge of the 830-hole C board without crossing the panels.
-// Safe right-header pins: GPIO1/2, 21, 38-40, 47. Do not use 19/20 (USB),
+// J3 pins in use: 21 (SCLK), 47 (MOSI), 38 (DC), 39 (servo), 40 (right CS).
+// J3 pins still free: GPIO1 / GPIO2 (J3-4 / J3-5). Do not use 19/20 (USB),
 // 35-37 (octal PSRAM), 43/44 (UART), 45/46 (strapping), 0 (BOOT) or 48 (RGB).
 #define EYE_USE_RIGHT_HEADER 1
 
@@ -24,10 +25,32 @@
 // Two INMP441 microphones share SCK/WS/SD. Their L/R pins are strapped to
 // GND and 3V3 respectively so they occupy the I2S left/right slots.
 // Set DUAL_MIC_ENABLED to 0 to fall back to the original single microphone.
+//
 // DUAL_MIC_DISTANCE_MM is the measured centre-to-centre spacing between the
-// two INMP441 pickup holes (currently about 130 mm on the C-board layout).
+// two INMP441 pickup holes. Measure it on the real housing, do not copy this
+// number: every angle below is derived from it, so 5 mm of error is a ~4 %
+// scale error on the bearing.
+//
+// 2026-12-08: 130 -> 100 mm, because 130 mm is too wide for the product
+// housing. What changes with the shorter bar (16 kHz, c = 343 m/s):
+//   - max delay drops from 6.06 to 4.67 samples (max_lag_ derives itself),
+//   - one lag now spans 12.3 deg instead of 9.45 deg at broadside,
+//   - the ~5-sample-wide correlation peak (set by the 3 kHz passband, not by
+//     the spacing) now fills 57 % of the search window instead of 44 %, so
+//     the raw bearing is noisier and endfire (|bearing| > 60 deg) degrades
+//     first,
+//   - the in-window grating-lobe threshold c/d rises from 2.64 to 3.43 kHz,
+//     i.e. the 3.5 kHz low pass is now almost free of rival peaks and must
+//     NOT be narrowed.
+// The bearing lock needed a rework after this: its deadband was briefly raised
+// to 13 deg, but the 2026-12-09 tests showed the per-phrase median is repeatable
+// to +-2 deg even on the shorter bar, so the noise is handled in time (one
+// evidence per phrase, two phrases to agree) and the deadband went back to
+// 8 deg. DOA_BEARING_OFFSET_DEG measured -1.4 deg of error on the centre seat,
+// i.e. 2 deg at the servo, so it is fine as is; SERVO_DEG_PER_BEARING is still
+// the 130 mm value and needs re-checking with symmetric seats.
 #define DUAL_MIC_ENABLED 1
-#define DUAL_MIC_DISTANCE_MM 130
+#define DUAL_MIC_DISTANCE_MM 100
 
 // Gain applied only to the left channel of the DOA copy (the mono ASR path is
 // never scaled). The two INMP441 boards are not equally sensitive.
@@ -98,20 +121,53 @@
 // set this to old_offset - raw. Better still, rotate the C board so the bar is
 // square to your seat and put this back to 0 - then the numbers are true
 // bearings.
+//
+// CHECKED on the 100 mm bar 2026-12-09: the centre seat reads -1.4 to +1.9 deg
+// over three phrases, i.e. 2-3 deg at the servo (1.6 gain) - inside the servo's
+// own 3 deg step, so -10 stays. Re-measure only if the mic bar is rotated in the
+// housing: stand where you want 0, read `med` over 2-3 phrases, subtract it.
 #define DOA_BEARING_OFFSET_DEG (-10.0f)
 #define DOA_BEARING_SIGN (+1.0f)
 
-// Debug: log the raw L/R mic RMS every ~3 s even when nobody is speaking, so
-// you can confirm the microphones carry signal before VAD/wake ever fires.
-// Set to 1 again if a mic dies or is re-wired; 0 keeps the idle log quiet.
-#define DUAL_MIC_LOG_IDLE_LEVEL 1
+// ---- debug log switches (all 0 in the release build) ----------------------
+// Each one costs a rebuild to flip, so they are grouped here and documented in
+// README "日志与排错". Everything below is OFF for the 2026-12-09 release; the
+// normal log is one DOA line per 500 ms plus errors.
 
-// Debug: on any 10 ms block whose samples reach ~88 % of full scale, dump the
-// raw I2S words (max one line per second, count per channel, first six L/R
-// pairs). Tells "two mics fighting for one slot" (words pinned at
-// 7ffffxxx/80000xxx), "slot floating" (random words, VDD or a cold joint) and
-// "slot phase slipped" (L == R) apart. Turn back to 0 after the fix.
-#define DUAL_MIC_LOG_RAW_DIAG 1
+// 1 = also log the raw L/R mic RMS every ~3 s while nobody speaks. Use it to
+// confirm both microphones carry signal (and stay balanced) before VAD ever
+// fires - the first thing to check after re-wiring or replacing a mic.
+#define DUAL_MIC_LOG_IDLE_LEVEL 0
+
+// 1 = on any 10 ms block whose samples reach ~88 % of full scale, dump the raw
+// I2S words (max one line per second: count per channel, first six L/R pairs).
+// Tells "two mics fighting for one slot" (words pinned at 7ffffxxx/80000xxx),
+// "slot floating" (random words, VDD or a cold joint) and "slot phase slipped"
+// (L == R) apart. Only needed when a mic misbehaves, and it is nearly silent
+// otherwise (it only fires on saturation).
+#define DUAL_MIC_LOG_RAW_DIAG 0
+
+// Delay applied to the software playback reference handed to the AFE's echo
+// canceller, in milliseconds. Keep this at 0 for my-s3-diy: Write() records the
+// reference only after i2s_channel_write() has loaded the whole 60 ms chunk
+// into the DMA queue, so the first sample of that chunk is about to play when
+// StorePlaybackReference() runs. Adding 60 ms here makes the reference STALE:
+// while the mic hears the current chunk, the AEC is fed the previous one
+// (measured 2026-12-09: `AFE voice out rms` 9000-19000 during TTS with
+// `vad=1`, and the ASR transcribing the assistant's own sentences back as
+// user input).
+// Sweep 0 / 10 / 30 / 60 only if the DMA descriptor geometry changes.
+#define DUAL_MIC_REF_DELAY_MS 0
+
+// 1 = one line per second while the speaker is playing, e.g.
+//   TX 1440 samples, vol=50, peak=458752000 (of 536854528)
+// "peak / of" reads as a percentage of full scale at the current volume. It
+// separates the three "text on screen but silent speaker" cases: no line at all
+// (nothing reaches the codec), peak=0 (volume 0 or a silent source) and peak
+// large (the I2S stream is fine, look at the amp and the speaker wiring).
+// OFF now that the 2026-12-09 echo investigation is complete. Turn it back on
+// only if "text but no voice" comes back.
+#define DUAL_MIC_LOG_TX_LEVEL 0
 
 // I2S mic pins moved to the lower left header, next to the C board.
 #define AUDIO_I2S_MIC_GPIO_WS GPIO_NUM_10
@@ -165,23 +221,42 @@
 #define EYE_LCD_HEIGHT 240
 
 #if EYE_USE_RIGHT_HEADER
-// Right-hand header. The signal bundle exits toward the right edge of the C
-// board, keeping the two round panels clear. Only the two CS wires use the
-// left-hand header, in its UPPER half: left CS = GPIO17, right CS = GPIO18.
+// Header split after the 2026-12-08 rewiring. The SPI data bundle still exits
+// toward the right edge of the C board so the wires do not cross the panels,
+// but each control line now uses the header its harness actually reaches:
 //
-// Why not GPIO13/14 (the previous choice): those are J1 pins 21/22, i.e. the
-// two pins immediately above the J1 5V pin (pin 23). One mis-inserted dupont
-// there puts the board's 5V rail straight into a panel's CS input, and that
-// same corner also carried the mic's SCK/WS/SD wires. Moving the CS pair up to
-// GPIO17/18 leaves only GPIO10/11/12 (mic) near the 5V pin.
-// GPIO17/18 are otherwise free: not strapping (0/3/45/46), not USB (19/20),
-// not flash/PSRAM (26-37), not UART0 (43/44), not the RGB LED (48).
-#define EYE_SPI_RST_PIN GPIO_NUM_40
+//   SCLK / MOSI / DC   -> J3 (right)   GPIO21 / GPIO47 / GPIO38
+//   RST (both panels)  -> J1 (left)    GPIO8
+//   left eye CS        -> J1 (left)    GPIO17
+//   right eye CS       -> J3 (right)   GPIO40
+//
+// GPIO8 for RST is J1-12, immediately below the left CS on J1-11 (GPIO18), so
+// the two left-header eye wires form one adjacent pair in the UPPER half of J1
+// and stay far from the 5V on J1-21. GPIO8 is otherwise unused: not strapping
+// (0/3/45/46), not USB (19/20), not flash/PSRAM (26-37), not UART0 (43/44).
+//
+// GPIO40 for the right CS is J3-8, the pin RST used to sit on, i.e. an in-place
+// swap on the right header: it is one pin above the servo PWM (GPIO39, J3-9)
+// and two above the eye DC (GPIO38, J3-10). GPIO40 is MTDO, but JTAG is already
+// unusable here (GPIO39/41/42 carry the servo and the OLED) and flashing and
+// logs go over UART on 43/44.
+//
+// Why not GPIO13/14 (the CS pair before GPIO17/18): they are J1-19/20, i.e. the
+// two pins immediately above the 5V on J1-21. One mis-inserted dupont there
+// puts 5V straight into a panel input, and that same corner also carried the
+// mic's SCK/WS/SD. GPIO17/8 leave only GPIO10/11/12 (mic) near the 5V pin.
+//
+// NOTE on pin numbers: this block follows the ESP32-S3-DevKitC-1 v1.1 user
+// guide, where each header has 22 positions and J1-1 is 3V3. An older version
+// of this comment called GPIO13/14 "J1 pins 21/22" and 5V "pin 23"; the guide
+// says J1-19/20 are GPIO13/14 and J1-21 is 5V. Count against the silkscreen,
+// not that old note: two positions off at the bottom of J1 is the 5V rail.
+#define EYE_SPI_RST_PIN GPIO_NUM_8
 #define EYE_LEFT_CS_PIN GPIO_NUM_17
 #define EYE_SPI_DC_PIN GPIO_NUM_38
 #define EYE_SPI_MOSI_PIN GPIO_NUM_47
 #define EYE_SPI_SCLK_PIN GPIO_NUM_21
-#define EYE_RIGHT_CS_PIN GPIO_NUM_18
+#define EYE_RIGHT_CS_PIN GPIO_NUM_40
 #else
 #define EYE_SPI_SCLK_PIN GPIO_NUM_12
 #define EYE_SPI_MOSI_PIN GPIO_NUM_11
@@ -214,26 +289,33 @@
 // roughly +-60 deg of bearing, far from the +-90 deg endfire limit.
 //
 // SERVO_PWM_PIN is on the right-hand header (J3) because that side faces the
-// servo hanging under the C board. Of the pins left free there (GPIO1, GPIO2,
-// GPIO39), GPIO39 sits directly below GPIO40, which the eye RST already uses,
-// so the servo wire can follow the existing eye bundle down the right edge.
-// GPIO39 is also MTCK, but JTAG is already unusable here (GPIO41/42 carry the
-// OLED), and flashing/monitoring go over UART on 43/44.
+// servo hanging under the C board. GPIO39 is J3-9, wedged between the right-eye
+// CS (GPIO40, J3-8) and the eye DC (GPIO38, J3-10), so the servo wire can
+// follow the existing eye bundle down the right edge. GPIO39 is also MTCK, but
+// JTAG is already unusable here (GPIO41/42 carry the OLED), and
+// flashing/monitoring go over UART on 43/44.
 #define SERVO_ENABLED 1
 #define SERVO_PWM_PIN GPIO_NUM_39
 #define SERVO_CENTER_DEG 90.0f  // servo pulse angle when bearing == 0 (points at user)
 // 1.0 so the horn tracks the bearing 1:1: walking from bearing -15 deg to
-// +45 deg pans the horn exactly 60 deg. A 130 mm array at 16 kHz still makes
-// 1 sample == 9.45 deg, so the bearing wobbles by +-5..10 deg for a fixed
-// talker; the bearing lock's 5 deg deadband and 20 deg/s slew limit already
-// remove most of that, so the horn drifts over smoothly instead of jittering.
+// +45 deg pans the horn exactly 60 deg. A 100 mm array at 16 kHz makes
+// 1 sample == 12.3 deg, so a single window wobbles by more than that for a
+// fixed talker; the bearing lock's 8 deg deadband plus the 200 ms evidence
+// blocks already remove most of it, so the horn settles instead of jittering.
 // Drop to 0.8 only if the horn visibly hunts on the real robot.
 // 1.6, not 1.0. The DOA under-reads in this room: a talker standing at endfire
-// (90 deg to the mic axis) reached only 3.70 of the 6.06 sample maximum, i.e.
-// the reported bearing is roughly 60% of the truth, and every other position
-// undershot by a similar factor. Rather than fight the correlator, the mapping
-// is scaled so that the horn lands on the talker; re-check at three positions
-// and trim this if the head still falls short (higher) or overshoots (lower).
+// (90 deg to the mic axis) reached only 3.70 of the 6.06 sample maximum on the
+// 130 mm bar, i.e. the reported bearing is roughly 60 % of the truth, and
+// every other position undershot by a similar factor. Rather than fight the
+// correlator, the mapping is scaled so that the horn lands on the talker.
+//
+// STILL the 130 mm figure (checked 2026-12-09, not re-measured): the
+// compression is a ratio (both the delay and the maximum delay scale with the
+// spacing) so 1.6 should still be close, but the lag-0 pull is a larger
+// fraction of a shorter span. To verify, sit at two symmetric positions (e.g.
+// +-30 deg) and compare `med` against the real angle; raise this if the head
+// falls short of you, lower it if it overshoots. Lowering it to 1.0 also makes
+// the head calmer: a 30 deg measurement swing then pans 30 deg instead of 48.
 #define SERVO_DEG_PER_BEARING 1.6f
 #define SERVO_SIGN (+1.0f)  // flip to -1.0f if the horn pans the wrong way
 // Start narrow and widen only after calibration (see README, MCP tools).

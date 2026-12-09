@@ -243,6 +243,14 @@ void Application::Run() {
                 pending_listening_start_ = false;
                 StartListeningAudio();
             }
+            if (GetDeviceState() == kDeviceStateListening &&
+                listening_mode_ == kListeningModeRealtime) {
+                // tts stop can arrive before the decoder queue is empty. The
+                // residue gate stayed on for the playback tail so its echo
+                // could not be uploaded; now the tail is gone, every frame
+                // must be uploaded again.
+                audio_service_.SetUplinkVadGate(false);
+            }
         }
 
         if (bits & MAIN_EVENT_TOGGLE_CHAT) {
@@ -1133,9 +1141,12 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
-            // Playback is over, so the residue gate installed on entering
-            // Speaking no longer applies and every frame must be uploaded.
-            audio_service_.SetUplinkVadGate(false);
+            // Keep the residue gate while TTS audio is still draining. In
+            // realtime mode the server sends tts stop before the decoder queue
+            // is empty; opening the gate here uploads the speaker tail as if
+            // the user had spoken.
+            audio_service_.SetUplinkVadGate(listening_mode_ == kListeningModeRealtime &&
+                                            !audio_service_.IsPlaybackIdle());
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
