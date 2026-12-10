@@ -203,14 +203,21 @@ void AudioService::Start() {
         "audio_output", 2048, this, 4, &audio_output_task_handle_);
 #endif
 
-    /* Start the opus codec task */
+    /* Start the opus codec task.
+     *
+     * Priority 3, same as the AFE processing task. At priority 2 it sat below
+     * audio_output (4) and audio_afe (3), so both starved it during playback:
+     * the uplink encode queue overflowed ("Encode queue is full, dropping
+     * oldest frame") and the UDP receive task, which is even lower, lost
+     * downlink packets ("Received audio packet with wrong sequence"). It stays
+     * below audio_output and audio_input so playback and capture keep priority. */
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+        "opus_codec", 2048 * 12, this, 3, &opus_codec_task_handle_);
 }
 
 void AudioService::Stop() {
@@ -505,8 +512,12 @@ void AudioService::OpusCodecTask() {
             }
             lock.lock();
         }
-        /* Encode the audio to send queue */
-        if (!audio_encode_queue_.empty()) {
+        /* Encode the audio to send queue.
+         *
+         * Drain the whole queue in one pass: encoding one frame per loop
+         * iteration meant every decode also delayed the uplink by a full
+         * iteration, so a burst during playback could not catch up. */
+        while (!audio_encode_queue_.empty()) {
             auto task = std::move(audio_encode_queue_.front());
             audio_encode_queue_.pop_front();
             audio_queue_cv_.notify_all();

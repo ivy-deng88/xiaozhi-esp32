@@ -25,6 +25,10 @@ fi
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "==> Building my-s3-diy (zh-CN)..."
 
+    # managed_components/ is gitignored and regenerated on reconfigure, so the
+    # local fixes there have to be re-applied before every build.
+    "$BOARD_DIR/patch_managed_components.sh"
+
     # ESP-IDF may reuse esp_app_desc.c.obj during incremental builds, which
     # keeps the old __DATE__/__TIME__ in the flashed image even though the
     # application code changed. Remove it so each normal build reports the

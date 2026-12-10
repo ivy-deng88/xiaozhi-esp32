@@ -14,6 +14,7 @@ MG996 舵机做声源定位跟随。
 | [docs/DISPLAY.md](docs/DISPLAY.md) | OLED 与眼睛的分工、状态动效、单眼调试、换皮肤、表情 |
 | [docs/BUILD_FLASH.md](docs/BUILD_FLASH.md) | 编译、烧录、monitor、常见报错 |
 | [docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md) | **全双工回声故障**的现象、根因与修复（含排查弯路） |
+| [docs/PACKET_LOSS.md](docs/PACKET_LOSS.md) | 下行 UDP 丢包（`wrong sequence`）和上行编码队列溢出（`Encode queue is full`） |
 | [EYE_SYSTEM.md](EYE_SYSTEM.md) | 眼睛皮肤、状态动效、眨眼参数和 7 套参考纹理 |
 
 > **先看 [docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md)**：设备把自己说的话听回来、
@@ -81,7 +82,8 @@ SKIP_BUILD=1 ./main/boards/my-s3-diy/flash.sh
 
 | 现象 | 先看 |
 | :--- | :--- |
-| 自己听自己说话 / 播报被切 / 说话卡顿 | [docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md) |
+| 自己听自己说话 / 播报被切 | [docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md) |
+| 播报断续 / `wrong sequence` / `Encode queue is full` | [docs/PACKET_LOSS.md](docs/PACKET_LOSS.md) |
 | 唤醒失效、左声道满量程噪声 | [docs/HARDWARE_WIRING.md](docs/HARDWARE_WIRING.md) 的"双屏供电会污染麦克风" |
 | 屏幕全黑 / 颜色反了 / 眼睛上下颠倒 | [docs/DISPLAY.md](docs/DISPLAY.md) 的"显示排错" |
 | 舵机不动 / 转头方向反 / 停住后蜂鸣 | [docs/SERVO.md](docs/SERVO.md) |

@@ -39,7 +39,11 @@
  */
 
 #define OPUS_FRAME_DURATION_MS 60
-#define MAX_ENCODE_TASKS_IN_QUEUE 2
+// Uplink frames waiting for the Opus encoder. The encoder task sits below the
+// AFE task in priority, so a burst of gated frames during playback can back up;
+// 2 frames (120 ms) overflowed almost immediately. 8 frames is 480 ms of
+// headroom for ~15 KB of PCM.
+#define MAX_ENCODE_TASKS_IN_QUEUE 8
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 2
 #define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)
 #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
