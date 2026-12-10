@@ -46,6 +46,7 @@ public:
     void EncodeWakeWordData() override;
     bool GetWakeWordOpus(std::vector<uint8_t>& opus) override;
     const std::string& GetLastDetectedWakeWord() const override { return last_detected_wake_word_; }
+    void SetRawUplink(bool enabled) override { raw_uplink_.store(enabled); }
 
 private:
     enum class WakeDetector {
@@ -80,6 +81,9 @@ private:
     // Incremented whenever an active AFE session is invalidated. ProcessingTask
     // uses it to reject a fetch result produced before a disable/re-enable cycle.
     std::atomic<uint32_t> control_generation_{0};
+    // Send the raw microphone signal to the output callback instead of the AFE
+    // result. See AudioEngine::SetRawUplink().
+    std::atomic<bool> raw_uplink_{false};
     WakeDetector wake_detector_ = WakeDetector::kNone;
 
     std::unique_ptr<CustomWakeWord> custom_wake_word_;

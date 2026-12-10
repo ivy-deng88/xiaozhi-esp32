@@ -22,6 +22,13 @@
 #define DUAL_MIC_LOG_RAW_DIAG 0
 #endif
 
+// Logs the mono sample and echo reference actually handed to the AFE, once per
+// second. This is what separates "the AFE is amplifying" from "the microphone
+// really is this loud", and shows whether the reference level matches playback.
+#ifndef DUAL_MIC_LOG_AFE_INPUT
+#define DUAL_MIC_LOG_AFE_INPUT 1
+#endif
+
 // 2nd-order Butterworth biquad (RBJ cookbook) applied per channel to the DOA
 // copy only, never to the mono ASR path.
 struct DoaBiquad {
@@ -279,7 +286,7 @@ protected:
     void SetVoiceActivity(bool active) override;
 
 private:
-    void StorePlaybackReference(const int16_t* data, int samples);
+    void StorePlaybackReference(const int16_t* data, int samples, float gain);
     int16_t PopPlaybackReference();
 
     static constexpr int kMaxFrames = 512;
@@ -328,6 +335,21 @@ private:
     int32_t doa_buffer_[kMaxSlots] = {0};
     DoaBandPass doa_band_left_;
     DoaBandPass doa_band_right_;
+    // DC / sub-bass blocker on the mono ASR path.
+    //
+    // The DOA copy has always gone through a 500 Hz high-pass, which is why its
+    // logged rms sits around 180 in a quiet room. The mono path handed the raw
+    // 20-bit sample straight to the AFE: the INMP441's DC offset and sub-bass
+    // rumble survived, so `AFE voice out rms` read 1085~16082 with vad=1 while
+    // nobody was speaking. That kept the uplink permanently open (encode queue
+    // overflow), made the server VAD see speech during playback (cutting TTS
+    // mid-sentence) and got the residue transcribed as user turns.
+    //
+    // 200 Hz keeps the whole speech band and the wake-word band intact (a
+    // telephony-band 300 Hz high-pass is still fine for WakeNet) while removing
+    // the 80-500 Hz rumble that the DOA band-pass was already filtering out.
+    static constexpr float kMonoDcBlockHz = 200.0f;
+    DoaBiquad mono_dc_block_;
 #if DUAL_MIC_LOG_RAW_DIAG
     void ScanRawForDiagnostics(int frames);
     TickType_t last_raw_diag_ticks_ = 0;

@@ -36,6 +36,23 @@ public:
     virtual void EncodeWakeWordData() = 0;
     virtual bool GetWakeWordOpus(std::vector<uint8_t>& opus) = 0;
     virtual const std::string& GetLastDetectedWakeWord() const = 0;
+
+    /**
+     * Send the unprocessed microphone signal to the output callback instead of
+     * the AFE result.
+     *
+     * The AFE output on this board is 5~20x louder than the microphone signal
+     * it was built from (measured `AFE voice out rms=969~13500` against a
+     * `DualMicAudio rms` of ~300), and its VAD reports speech continuously even
+     * in a silent room. Feeding that to the server makes ASR hallucinate user
+     * turns out of amplified noise, e.g. a welcome greeting coming back as
+     * "你好，我是小天。".
+     *
+     * The uplink is closed while the assistant speaks, so the echo canceller is
+     * not needed on this path; the AFE keeps running for the wake word and for
+     * the DOA voice-activity signal.
+     */
+    virtual void SetRawUplink(bool enabled) { (void)enabled; }
 };
 
 #endif

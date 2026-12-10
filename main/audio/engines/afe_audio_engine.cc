@@ -271,7 +271,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 
 void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     EventBits_t bits = xEventGroupGetBits(event_group_);
-    if ((bits & kVoiceProcessingEnabled) && !kUseAfeForVoiceProcessing) {
+    if ((bits & kVoiceProcessingEnabled) && (!kUseAfeForVoiceProcessing || raw_uplink_.load())) {
         OutputRawAudio(data);
     }
     if (afe_data_ == nullptr || (bits & kAfeActive) == 0) {
@@ -529,6 +529,14 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
         ESP_LOGI(TAG, "AFE voice out rms=%.0f vad=%d samples=%u",
                  sqrtf(sum / std::max<size_t>(samples, 1)), (int)result->vad_state,
                  (unsigned)samples);
+    }
+
+    // The uplink is fed from Feed() in raw mode; never emit the AFE result too,
+    // otherwise every frame would be uploaded twice. The rms diagnostic above
+    // must keep running either way: it is what tells whether the echo canceller
+    // is working.
+    if (raw_uplink_.load()) {
+        return;
     }
 
     output_buffer_.insert(output_buffer_.end(), result->data, result->data + samples);

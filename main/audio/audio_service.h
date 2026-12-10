@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -43,6 +44,12 @@
 #define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)
 #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
 #define AUDIO_TESTING_MAX_DURATION_MS 10000
+// Minimum AFE output level, while the assistant is speaking, for a frame to be
+// uploaded. Measured on this board with the echo reference correctly scaled:
+// residue during playback sits at 100~1460, a real user utterance at 11383.
+// Raise it if the assistant still interrupts itself, lower it if a quiet
+// barge-in is ignored.
+#define UPLINK_MIN_RMS_DURING_PLAYBACK 2000
 #define MAX_TIMESTAMPS_IN_QUEUE 3
 
 #define AUDIO_POWER_TIMEOUT_MS 15000
@@ -150,10 +157,49 @@ public:
      * server-side VAD reads as speech and interrupts on. Enabling the gate
      * during playback means only frames the device itself considers speech are
      * uploaded, which keeps full-duplex interruption working for real speech.
+     *
+     * The gate additionally requires the local VAD to stay on speech for
+     * kUplinkVadHoldMs before any frame is uploaded: AEC residue shows up as
+     * short, intermittent vad=1 bursts (measured rms 1600~9400 during playback),
+     * while a real barge-in is sustained. Without the hold, the very first
+     * residue frame opens the uplink and the server transcribes the assistant's
+     * own voice as a user turn.
      */
-    void SetUplinkVadGate(bool enabled) { vad_gate_uplink_ = enabled; }
+    void SetUplinkVadGate(bool enabled) {
+        vad_gate_uplink_ = enabled;
+        if (!enabled) {
+            uplink_hold_buffer_.clear();
+        }
+    }
+
+    /**
+     * Hard-mute all uplink frames regardless of local VAD.
+     *
+     * The VAD gate is not enough for the short tail after TTS: AEC residue can
+     * still be classified as speech, which is then transcribed as a user turn.
+     */
+    void SetUplinkMuted(bool muted) {
+        uplink_muted_ = muted;
+        if (muted) {
+            uplink_hold_buffer_.clear();
+        }
+    }
 
     void SetCallbacks(AudioServiceCallbacks& callbacks);
+
+    /**
+     * Upload the raw microphone signal instead of the AFE result.
+     *
+     * On this board the AFE output is 5~20x louder than the microphone signal
+     * and its VAD reports speech continuously, so ASR hallucinates user turns
+     * out of the amplified noise floor. The uplink is closed while the
+     * assistant speaks, so the echo canceller is not needed on this path.
+     */
+    void SetRawUplink(bool enabled) {
+        if (audio_engine_ != nullptr) {
+            audio_engine_->SetRawUplink(enabled);
+        }
+    }
 
     /**
      * Frames handed to the speaker so far. Application uses it to tell "the
@@ -223,6 +269,10 @@ private:
     bool audio_engine_initialized_ = false;
     bool voice_detected_ = false;
     bool vad_gate_uplink_ = false;
+    bool uplink_muted_ = false;
+    // A few frames kept while the level gate is closed, flushed as soon as a
+    // frame passes it so a real barge-in keeps its first syllables.
+    std::vector<std::vector<int16_t>> uplink_hold_buffer_;
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else

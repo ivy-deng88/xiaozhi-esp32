@@ -22,6 +22,34 @@
 
 #define TAG "Application"
 
+namespace {
+
+std::string GetPeerJsonString(const cJSON* root, const char* key, size_t max_length = 1024) {
+    auto item = cJSON_GetObjectItem(root, key);
+    if (!cJSON_IsString(item) || item->valuestring == nullptr) {
+        return {};
+    }
+    size_t length = strnlen(item->valuestring, max_length + 1);
+    if (length > max_length) {
+        return {};
+    }
+    return std::string(item->valuestring, length);
+}
+
+uint64_t GetPeerJsonUint64(const cJSON* root, const char* key) {
+    auto item = cJSON_GetObjectItem(root, key);
+    if (!cJSON_IsNumber(item) || item->valuedouble < 0) {
+        return 0;
+    }
+    double max_value = static_cast<double>(std::numeric_limits<uint64_t>::max());
+    if (item->valuedouble > max_value) {
+        return 0;
+    }
+    return static_cast<uint64_t>(item->valuedouble);
+}
+
+}  // namespace
+
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
@@ -46,6 +74,19 @@ Application::Application() : notify_player_(audio_service_) {
                                                 .name = "clock_timer",
                                                 .skip_unhandled_events = true};
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    esp_timer_create_args_t tts_echo_tail_timer_args = {
+        .callback =
+            [](void* arg) {
+                Application* app = static_cast<Application*>(arg);
+                xEventGroupSetBits(app->event_group_, MAIN_EVENT_TTS_ECHO_TAIL_DONE);
+            },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "tts_echo_tail",
+        .skip_unhandled_events = true,
+    };
+    esp_timer_create(&tts_echo_tail_timer_args, &tts_echo_tail_timer_);
 }
 
 Application::~Application() {
@@ -57,6 +98,10 @@ Application::~Application() {
     if (startup_wake_word_hint_timer_ != nullptr) {
         esp_timer_stop(startup_wake_word_hint_timer_);
         esp_timer_delete(startup_wake_word_hint_timer_);
+    }
+    if (tts_echo_tail_timer_ != nullptr) {
+        esp_timer_stop(tts_echo_tail_timer_);
+        esp_timer_delete(tts_echo_tail_timer_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -202,7 +247,7 @@ void Application::Run() {
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
         MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT |
-        MAIN_EVENT_PROTOCOL_PENDING;
+        MAIN_EVENT_PROTOCOL_PENDING | MAIN_EVENT_TTS_ECHO_TAIL_DONE;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -243,12 +288,24 @@ void Application::Run() {
                 pending_listening_start_ = false;
                 StartListeningAudio();
             }
-            if (GetDeviceState() == kDeviceStateListening &&
+            if (tts_echo_tail_pending_ && GetDeviceState() == kDeviceStateListening &&
                 listening_mode_ == kListeningModeRealtime) {
-                // tts stop can arrive before the decoder queue is empty. The
-                // residue gate stayed on for the playback tail so its echo
-                // could not be uploaded; now the tail is gone, every frame
-                // must be uploaded again.
+                // The decode queue is empty, but the speaker/amplifier still has
+                // a short acoustic tail. Keep the uplink gate closed for a fixed
+                // grace period; opening it here is what let the assistant's own
+                // last syllable come back as "你" in ASR.
+                StartTtsEchoTailGuard();
+            }
+        }
+
+        if (bits & MAIN_EVENT_TTS_ECHO_TAIL_DONE) {
+            // A new listening turn or a new TTS turn may have started while the
+            // timer was pending; only release the gate if we are still in the
+            // same realtime listening state.
+            if (GetDeviceState() == kDeviceStateListening &&
+                listening_mode_ == kListeningModeRealtime && audio_service_.IsPlaybackIdle()) {
+                ESP_LOGI(TAG, "TTS echo tail done, opening uplink");
+                audio_service_.SetUplinkMuted(false);
                 audio_service_.SetUplinkVadGate(false);
             }
         }
@@ -325,11 +382,22 @@ void Application::Run() {
             // frame is either a text-only reply or a lost stream. Without this
             // the state machine sits in Speaking, the uplink gate stays on and
             // the next phrase is never answered.
+            //
+            // A valid TTS stream can take much longer than 3 s to deliver its
+            // first audio frame when the server is still waiting for the LLM.
+            // Use a longer hard limit while "tts start" has been received, and
+            // keep the short limit for text-only/lost turns with no TTS stream.
             if (GetDeviceState() == kDeviceStateSpeaking &&
-                audio_service_.GetPlaybackCount() == speaking_playback_mark_ &&
-                (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - speaking_since_ms_ > 3000) {
-                ESP_LOGW(TAG, "no audio 3 s into Speaking, falling back to listening");
-                SetDeviceState(kDeviceStateListening);
+                audio_service_.GetPlaybackCount() == speaking_playback_mark_) {
+                const uint32_t elapsed_ms =
+                    (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - speaking_since_ms_;
+                const uint32_t limit_ms = tts_stream_active_ ? 15000 : 3000;
+                if (elapsed_ms > limit_ms) {
+                    ESP_LOGW(TAG, "no audio %u ms into Speaking, falling back to listening",
+                             (unsigned)elapsed_ms);
+                    tts_stream_active_ = false;
+                    SetDeviceState(kDeviceStateListening);
+                }
             }
 
             // Print debug info every 10 seconds
@@ -640,6 +708,7 @@ void Application::InitializeProtocol() {
 
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        Schedule([this]() { EndPeerSpeech(false); });
         // Realtime mode keeps the uplink running while the server streams TTS,
         // so encoded frames can still be sitting in the send queue when the
         // server closes the session (the goodbye in the log arrives a few
@@ -706,6 +775,7 @@ void Application::InitializeProtocol() {
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     aborted_ = false;
+                    tts_stream_active_ = true;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
@@ -728,9 +798,13 @@ void Application::InitializeProtocol() {
                                      (unsigned)(now_ms - speaking_since_ms_));
                             return;
                         }
+                        tts_stream_active_ = false;
                         if (listening_mode_ == kListeningModeManualStop) {
+                            CancelTtsEchoTailGuard();
+                            tts_echo_tail_pending_ = false;
                             SetDeviceState(kDeviceStateIdle);
                         } else {
+                            tts_echo_tail_pending_ = listening_mode_ == kListeningModeRealtime;
                             SetDeviceState(kDeviceStateListening);
                         }
                     }
@@ -793,6 +867,8 @@ void Application::InitializeProtocol() {
             if (cJSON_IsObject(payload)) {
                 McpServer::GetInstance().ParseMessage(payload);
             }
+        } else if (strcmp(type->valuestring, "peer") == 0) {
+            HandlePeerMessage(root);
         } else if (strcmp(type->valuestring, "system") == 0) {
             auto command = cJSON_GetObjectItem(root, "command");
             if (cJSON_IsString(command)) {
@@ -836,6 +912,180 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->Start();
+}
+
+void Application::HandlePeerMessage(const cJSON* root) {
+    auto state_item = cJSON_GetObjectItem(root, "state");
+    if (!cJSON_IsString(state_item) || state_item->valuestring == nullptr) {
+        ESP_LOGW(TAG, "Peer message has no state");
+        return;
+    }
+
+    std::string action = state_item->valuestring;
+    if (action != "start" && action != "sentence_start" && action != "stop" &&
+        action != "abort") {
+        ESP_LOGW(TAG, "Unknown peer state: %s", action.c_str());
+        return;
+    }
+
+    std::string peer_id = GetPeerJsonString(root, "peer_id", 128);
+    if (!peer_id.empty() && peer_id != SystemInfo::GetMacAddress() &&
+        peer_id != Board::GetInstance().GetUuid()) {
+        ESP_LOGD(TAG, "Ignoring peer message for another device");
+        return;
+    }
+
+    std::string room_id = GetPeerJsonString(root, "room_id", 128);
+    uint64_t turn_id = GetPeerJsonUint64(root, "turn_id");
+    if (room_id.empty() || (action != "abort" && turn_id == 0)) {
+        ESP_LOGW(TAG, "Ignoring invalid peer message: room=%s turn=%llu", room_id.c_str(),
+                 static_cast<unsigned long long>(turn_id));
+        return;
+    }
+
+    std::string speaker_id = GetPeerJsonString(root, "origin_device_id", 128);
+    std::string speaker_name = GetPeerJsonString(root, "speaker_name", 64);
+    if (speaker_name.empty()) {
+        speaker_name = speaker_id.empty() ? "Peer" : speaker_id;
+    }
+    std::string text = GetPeerJsonString(root, "text", 2048);
+
+    std::vector<TextGlyph> glyphs;
+    uint8_t bpp = 0;
+    if (action == "sentence_start") {
+        TextGlyphPayload::Parse(root, glyphs, bpp);
+    }
+
+    Schedule([this, action = std::move(action), room_id = std::move(room_id), turn_id,
+              speaker_id = std::move(speaker_id), speaker_name = std::move(speaker_name),
+              text = std::move(text), glyphs = std::move(glyphs), bpp]() mutable {
+        if (action == "start") {
+            BeginPeerSpeech(room_id, turn_id, speaker_id, speaker_name);
+        } else if (action == "sentence_start") {
+            UpdatePeerSpeechText(room_id, turn_id, text, std::move(glyphs), bpp);
+        } else if (action == "stop") {
+            if (IsCurrentPeerTurn(room_id, turn_id)) {
+                EndPeerSpeech(false);
+            }
+        } else if (action == "abort") {
+            if (IsCurrentPeerTurn(room_id, turn_id)) {
+                EndPeerSpeech(true);
+            }
+        }
+    });
+}
+
+void Application::BeginPeerSpeech(const std::string& room_id, uint64_t turn_id,
+                                  const std::string& speaker_id,
+                                  const std::string& speaker_name) {
+    if (peer_speaking_) {
+        EndPeerSpeech(false);
+    }
+
+    auto state = GetDeviceState();
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+        state = GetDeviceState();
+    }
+    if (state != kDeviceStateIdle && state != kDeviceStateListening &&
+        state != kDeviceStateSpeaking) {
+        ESP_LOGW(TAG, "Ignore peer speech start in state %s",
+                 DeviceStateMachine::GetStateName(state));
+        return;
+    }
+
+    peer_speaking_ = true;
+    peer_room_id_ = room_id;
+    peer_turn_id_ = turn_id;
+    peer_speaker_id_ = speaker_id;
+    peer_speaker_name_ = speaker_name;
+    play_popup_on_listening_ = false;
+    pending_listening_start_ = false;
+
+    HideStartupWakeWordHint();
+
+    auto display = Board::GetInstance().GetDisplay();
+    display->SetStatus(peer_speaker_name_.c_str());
+    display->SetEmotion("neutral");
+    std::string notice = "[" + peer_speaker_name_ + "]";
+    display->SetChatMessage("system", notice.c_str());
+
+    while (audio_service_.PopPacketFromSendQueue()) {
+    }
+    audio_service_.ResetDecoder();
+
+    if (state != kDeviceStateSpeaking) {
+        SetDeviceState(kDeviceStateSpeaking);
+    } else {
+        ApplyPeerSpeakingPolicy();
+    }
+
+    ESP_LOGI(TAG, "Peer speech started: room=%s turn=%llu speaker=%s", room_id.c_str(),
+             static_cast<unsigned long long>(turn_id), speaker_name.c_str());
+}
+
+void Application::UpdatePeerSpeechText(const std::string& room_id, uint64_t turn_id,
+                                       const std::string& text, std::vector<TextGlyph>&& glyphs,
+                                       uint8_t bpp) {
+    if (!IsCurrentPeerTurn(room_id, turn_id) || text.empty()) {
+        return;
+    }
+
+    auto display = Board::GetInstance().GetDisplay();
+    display->AddTextGlyphs(glyphs, bpp);
+    std::string message = peer_speaker_name_ + ": " + text;
+    display->SetChatMessage("system", message.c_str());
+}
+
+void Application::EndPeerSpeech(bool aborted) {
+    if (!peer_speaking_) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "Peer speech %s: room=%s turn=%llu speaker=%s", aborted ? "aborted" : "ended",
+             peer_room_id_.c_str(), static_cast<unsigned long long>(peer_turn_id_),
+             peer_speaker_name_.c_str());
+
+    peer_speaking_ = false;
+    peer_room_id_.clear();
+    peer_turn_id_ = 0;
+    peer_speaker_id_.clear();
+    peer_speaker_name_.clear();
+
+    while (audio_service_.PopPacketFromSendQueue()) {
+    }
+    audio_service_.ResetDecoder();
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.SetUplinkVadGate(false);
+    audio_service_.EnableWakeWordDetection(true);
+
+    auto display = Board::GetInstance().GetDisplay();
+    display->SetChatMessage("system", "");
+
+    if (GetDeviceState() == kDeviceStateSpeaking) {
+        SetDeviceState(kDeviceStateIdle);
+    }
+}
+
+void Application::ApplyPeerSpeakingPolicy() {
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.SetUplinkVadGate(false);
+    audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+    while (audio_service_.PopPacketFromSendQueue()) {
+    }
+}
+
+bool Application::IsCurrentPeerTurn(const std::string& room_id, uint64_t turn_id) const {
+    if (!peer_speaking_) {
+        return false;
+    }
+    if (!room_id.empty() && room_id != peer_room_id_) {
+        return false;
+    }
+    if (turn_id != 0 && turn_id != peer_turn_id_) {
+        return false;
+    }
+    return true;
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
@@ -892,6 +1142,11 @@ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
+
+    if (peer_speaking_) {
+        EndPeerSpeech(false);
+        state = kDeviceStateIdle;
+    }
 
     if (state == kDeviceStateNotifying) {
         StopNotification();
@@ -957,6 +1212,11 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 void Application::HandleStartListeningEvent() {
     auto state = GetDeviceState();
 
+    if (peer_speaking_) {
+        EndPeerSpeech(false);
+        state = kDeviceStateIdle;
+    }
+
     if (state == kDeviceStateNotifying) {
         StopNotification();
         state = kDeviceStateIdle;
@@ -1015,6 +1275,14 @@ void Application::HandleWakeWordDetectedEvent() {
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
+
+    if (peer_speaking_) {
+        // A human wakes the device during robot-robot dialogue. Stop treating
+        // the peer as the active speaker and take the turn back for the user.
+        EndPeerSpeech(false);
+        BeginWakeWordInvoke(wake_word);
+        return;
+    }
 
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
@@ -1112,6 +1380,13 @@ void Application::HandleStateChangedEvent() {
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
 
+    // A pending echo-tail release belongs to the previous TTS turn. Any state
+    // transition (new wake word, new TTS, error, idle) supersedes it.
+    if (new_state != kDeviceStateListening) {
+        tts_echo_tail_pending_ = false;
+    }
+    CancelTtsEchoTailGuard();
+
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
     auto led = board.GetLed();
@@ -1141,12 +1416,21 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
-            // Keep the residue gate while TTS audio is still draining. In
-            // realtime mode the server sends tts stop before the decoder queue
-            // is empty; opening the gate here uploads the speaker tail as if
-            // the user had spoken.
-            audio_service_.SetUplinkVadGate(listening_mode_ == kListeningModeRealtime &&
-                                            !audio_service_.IsPlaybackIdle());
+            // Keep the residue gate while TTS audio is still draining, and for
+            // a short fixed window after the decode queue is empty. The speaker
+            // and amplifier still have an acoustic tail after IsPlaybackIdle()
+            // becomes true; opening immediately uploads that tail as speech.
+            if (listening_mode_ == kListeningModeRealtime &&
+                (tts_echo_tail_pending_ || !audio_service_.IsPlaybackIdle() ||
+                 esp_timer_is_active(tts_echo_tail_timer_))) {
+                audio_service_.SetUplinkVadGate(true);
+                if (tts_echo_tail_pending_ && audio_service_.IsPlaybackIdle() &&
+                    !esp_timer_is_active(tts_echo_tail_timer_)) {
+                    StartTtsEchoTailGuard();
+                }
+            } else {
+                audio_service_.SetUplinkVadGate(false);
+            }
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1164,6 +1448,12 @@ void Application::HandleStateChangedEvent() {
             }
             break;
         case kDeviceStateSpeaking:
+            if (peer_speaking_) {
+                display->SetStatus(peer_speaker_name_.c_str());
+                display->SetEmotion("neutral");
+                ApplyPeerSpeakingPolicy();
+                break;
+            }
             display->SetStatus(Lang::Strings::SPEAKING);
             // Sample the playback counter on entry: the premature-stop guard
             // and the no-audio fallback below both compare against it.
@@ -1176,10 +1466,10 @@ void Application::HandleStateChangedEvent() {
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             } else {
                 // Realtime keeps the uplink open so the user can talk over the
-                // playback, but the echo canceller leaves a residue that a
-                // server-side VAD reads as speech and interrupts on. Upload
-                // only what the local VAD calls speech; that residue is exactly
-                // what a local VAD does not call speech.
+                // reply. The echo canceller works now that the playback
+                // reference is scaled to the speaker level, and the gate drops
+                // every frame below UPLINK_MIN_RMS_DURING_PLAYBACK, so only a
+                // real utterance gets through.
                 audio_service_.SetUplinkVadGate(true);
             }
             audio_service_.ResetDecoder();
@@ -1265,6 +1555,24 @@ void Application::HideStartupWakeWordHint() {
     Board::GetInstance().GetDisplay()->RemoveChatMessage("assistant",
                                                          startup_wake_word_hint_message_.c_str());
     startup_wake_word_hint_message_.clear();
+}
+
+void Application::StartTtsEchoTailGuard() {
+    tts_echo_tail_pending_ = false;
+    if (tts_echo_tail_timer_ == nullptr) {
+        return;
+    }
+    esp_timer_stop(tts_echo_tail_timer_);
+    audio_service_.SetUplinkMuted(true);
+    ESP_ERROR_CHECK(esp_timer_start_once(tts_echo_tail_timer_, 1200 * 1000));
+    ESP_LOGI(TAG, "TTS echo tail guard started (1200 ms)");
+}
+
+void Application::CancelTtsEchoTailGuard() {
+    if (tts_echo_tail_timer_ != nullptr) {
+        esp_timer_stop(tts_echo_tail_timer_);
+    }
+    audio_service_.SetUplinkMuted(false);
 }
 
 void Application::StartListeningAudio() {
@@ -1376,6 +1684,7 @@ void Application::Schedule(std::function<void()>&& callback) {
 void Application::AbortSpeaking(AbortReason reason) {
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
+    tts_stream_active_ = false;
     if (protocol_) {
         protocol_->SendAbortSpeaking(reason);
     }

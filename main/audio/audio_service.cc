@@ -85,10 +85,45 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
-        // See SetUplinkVadGate(): frames the local VAD calls silence are not
-        // uploaded, so echo residue cannot be transcribed as an interruption.
-        if (vad_gate_uplink_ && !voice_detected_) {
+        // See SetUplinkVadGate()/SetUplinkMuted(): frames the gate rejects are
+        // dropped during playback, and the short acoustic tail after TTS is
+        // hard-muted because AEC residue can still be classified as speech.
+        if (uplink_muted_) {
+            uplink_hold_buffer_.clear();
             return;
+        }
+        if (vad_gate_uplink_) {
+            // The AFE VAD cannot be used as a gate on this board: it reports
+            // speech almost continuously (measured vad=1 with `AFE voice out
+            // rms` of 100~400 while nobody speaks). The level, however, separates
+            // the two cases cleanly once the echo reference is scaled correctly:
+            // residue during playback measures 100~1460, a real user utterance
+            // measures 11383. Frames below the floor are dropped.
+            double sum = 0.0;
+            for (int16_t sample : data) {
+                sum += static_cast<double>(sample) * sample;
+            }
+            const double mean_square = data.empty() ? 0.0 : sum / static_cast<double>(data.size());
+            // Integer square root is enough here: the gate only compares against a
+            // coarse level, and this keeps the audio task free of libm.
+            int32_t rms = 0;
+            while ((rms + 1) * (rms + 1) <= mean_square) {
+                ++rms;
+            }
+            if (rms < UPLINK_MIN_RMS_DURING_PLAYBACK) {
+                // Keep a couple of frames so a real utterance that starts just
+                // above the floor still reaches the server with its onset.
+                if (uplink_hold_buffer_.size() < 3) {
+                    uplink_hold_buffer_.push_back(std::move(data));
+                } else {
+                    uplink_hold_buffer_.clear();
+                }
+                return;
+            }
+            for (auto& pending : uplink_hold_buffer_) {
+                PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(pending));
+            }
+            uplink_hold_buffer_.clear();
         }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });

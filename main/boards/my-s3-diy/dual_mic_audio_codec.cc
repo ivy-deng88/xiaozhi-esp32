@@ -613,6 +613,7 @@ DualMicAudioCodec::DualMicAudioCodec(int input_sample_rate, int output_sample_ra
 
     doa_band_left_.Init(static_cast<float>(input_sample_rate_));
     doa_band_right_.Init(static_cast<float>(input_sample_rate_));
+    mono_dc_block_.InitHighPass(static_cast<float>(input_sample_rate_), kMonoDcBlockHz);
     doa_.Init(input_sample_rate_, mic_distance_mm);
     // Reserve the playback reference ring regardless of the switch: a late
     // allocation inside the audio task is not acceptable. 4k frames is about
@@ -674,7 +675,17 @@ int DualMicAudioCodec::Write(const int16_t* data, int samples) {
     }
 #endif
     if (input_reference_) {
-        StorePlaybackReference(data, samples);
+        // The reference must be what the speaker actually plays, not the raw
+        // decode output: the amp is driven with data * volume_factor, so at
+        // volume 50 the played signal is 0.25x of `data` while the reference
+        // used to be the full-scale `data`. That 4x mismatch makes the adaptive
+        // echo canceller over-subtract and leaves a large residue, which is what
+        // pushed `AFE voice out rms` above the microphone level during
+        // playback. At volume 100 the factor is 1.0 and the two matched, which
+        // is why the problem looked volume dependent.
+        const float ref_gain =
+            static_cast<float>(volume_factor) / 65536.0f;
+        StorePlaybackReference(data, samples, ref_gain);
     }
     // Anything already queued for the correlator came from before this write,
     // so the transition into playback is the moment to drop it.
@@ -691,7 +702,7 @@ int DualMicAudioCodec::Write(const int16_t* data, int samples) {
     return bytes_written / sizeof(int32_t);
 }
 
-void DualMicAudioCodec::StorePlaybackReference(const int16_t* data, int samples) {
+void DualMicAudioCodec::StorePlaybackReference(const int16_t* data, int samples, float gain) {
     // The speaker runs at the output rate and the mics at the input rate; the
     // AFE wants the reference at the mic rate. Linear interpolation is enough:
     // the reference only has to let the echo canceller recognise what it just
@@ -710,6 +721,7 @@ void DualMicAudioCodec::StorePlaybackReference(const int16_t* data, int samples)
         while (ref_out_pos_ < interval_end) {
             const double frac = ref_out_pos_ - (double)ref_in_count_;
             double value = ref_last_ + (data[i] - ref_last_) * frac;
+            value *= gain;
             if (!ref_delay_.empty()) {
                 // Kept for other DMA geometries. my-s3-diy uses 0: the
                 // reference is stored after i2s_channel_write() has queued the
@@ -742,10 +754,17 @@ int16_t DualMicAudioCodec::PopPlaybackReference() {
         ref_read_ = (ref_read_ + 1) % kRefBufferFrames;
         return value;
     }
-    // The read side asks for more frames than the write side produced (the two
-    // I2S clocks are independent), so hold the last level rather than feeding
-    // the AEC a stream of zeros, which would look like a burst of dropouts.
-    return ref_last_;
+    // The ring is empty: either the speaker is silent, or the two I2S clocks
+    // drifted and this frame has no reference yet.
+    //
+    // This MUST be silence. Holding ref_last_ here feeds the adaptive echo
+    // canceller a constant DC level that has no counterpart in the mic signal,
+    // so the filter diverges and the AFE output fills with large-amplitude
+    // garbage: measured `AFE voice out rms` 1000~16082 with vad=1 for ten
+    // seconds while nobody was speaking. That kept the uplink permanently open,
+    // overflowed the encode queue and got the assistant's own voice
+    // transcribed as user turns.
+    return 0;
 }
 
 #if DUAL_MIC_LOG_RAW_DIAG
@@ -896,12 +915,41 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
 #else
             clamp_i16(0.5f * (static_cast<float>(raw_left) + static_cast<float>(raw_right)));
 #endif
+        // Strip DC / sub-bass before the AFE. Without this the INMP441 offset
+        // reaches the echo canceller at full 20-bit scale, which is what kept
+        // `AFE voice out rms` at 1085~16082 with vad=1 in a silent room.
+        const int16_t mono_clean = clamp_i16(mono_dc_block_.Process(static_cast<float>(mono)));
         if (input_reference_) {
-            dest[i * 2] = mono;
+            dest[i * 2] = mono_clean;
             dest[i * 2 + 1] = PopPlaybackReference();
         } else {
-            dest[i] = mono;
+            dest[i] = mono_clean;
         }
+
+#if DUAL_MIC_LOG_AFE_INPUT
+        // Decisive diagnostic for "is the AFE amplifying, or is the mic really
+        // this loud": logs the exact mono sample handed to the AFE together with
+        // the echo reference it is paired with. One line per second.
+        {
+            static TickType_t last_log = 0;
+            const TickType_t now = xTaskGetTickCount();
+            if (now - last_log >= pdMS_TO_TICKS(1000)) {
+                last_log = now;
+                double mono_sum = 0.0;
+                double ref_sum = 0.0;
+                const int frames_for_log = frames;
+                for (int k = 0; k < frames_for_log; ++k) {
+                    const double m = dest[k * 2];
+                    const double r = dest[k * 2 + 1];
+                    mono_sum += m * m;
+                    ref_sum += r * r;
+                }
+                const double n = frames_for_log > 0 ? frames_for_log : 1;
+                ESP_LOGI(TAG, "AFE input: mono rms=%.0f ref rms=%.0f",
+                         sqrt(mono_sum / n), sqrt(ref_sum / n));
+            }
+        }
+#endif
     }
     // See Write(): frames recorded while the amplifier is playing are the echo,
     // not the talker. Drop them instead of letting the correlator relock onto
@@ -971,6 +1019,12 @@ void DualMicAudioCodec::EnableOutput(bool enable) {
         // canceller tries to subtract from a silent speaker.
         std::fill(ref_delay_.begin(), ref_delay_.end(), (int16_t)0);
         ref_delay_pos_ = 0;
+    } else {
+        // Playback stopped: drop every queued reference frame and the
+        // resampling state, so the canceller never tries to subtract audio the
+        // speaker has already finished playing.
+        ref_read_ = ref_write_;
+        ref_last_ = 0;
     }
     AudioCodec::EnableOutput(enable);
 }

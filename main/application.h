@@ -19,6 +19,7 @@
 #include "audio_service.h"
 #include "device_state.h"
 #include "device_state_machine.h"
+#include "display/text_glyph.h"
 #include "notify/notify_player.h"
 
 // Main event bits
@@ -37,7 +38,8 @@
 #define MAIN_EVENT_STATE_CHANGED        (1 << 12)
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
 #define MAIN_EVENT_STARTUP_HINT_TIMEOUT (1 << 14)
-#define MAIN_EVENT_PROTOCOL_PENDING (1 << 15)
+#define MAIN_EVENT_PROTOCOL_PENDING     (1 << 15)
+#define MAIN_EVENT_TTS_ECHO_TAIL_DONE    (1 << 16)
 
 enum AecMode {
     kAecOff,
@@ -138,9 +140,17 @@ private:
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
+    esp_timer_handle_t tts_echo_tail_timer_ = nullptr;
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
+    // True while another robot owns the conversation turn. Speaking state is
+    // reused for UI/audio routing, but normal uplink stays muted.
+    bool peer_speaking_ = false;
+    std::string peer_room_id_;
+    uint64_t peer_turn_id_ = 0;
+    std::string peer_speaker_id_;
+    std::string peer_speaker_name_;
     std::string last_error_message_;
     std::string startup_wake_word_hint_message_;
     AudioService audio_service_;
@@ -167,6 +177,8 @@ private:
     // silence from the speaker for the rest of the session.
     uint32_t speaking_playback_mark_ = 0;
     uint32_t speaking_since_ms_ = 0;
+    bool tts_stream_active_ = false;      // tts start received; no-audio fallback uses a longer limit
+    bool tts_echo_tail_pending_ = false;  // TTS stop happened; wait for playback drain before guarding
     TaskHandle_t activation_task_handle_ = nullptr;
 
 
@@ -184,11 +196,22 @@ private:
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
+    void StartTtsEchoTailGuard();
+    void CancelTtsEchoTailGuard();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
     void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
     void StopNotification();
     void HandleNotificationFinished(uint32_t playback_id, bool success);
+    void HandlePeerMessage(const cJSON* root);
+    void BeginPeerSpeech(const std::string& room_id, uint64_t turn_id,
+                         const std::string& speaker_id, const std::string& speaker_name);
+    void UpdatePeerSpeechText(const std::string& room_id, uint64_t turn_id,
+                              const std::string& text, std::vector<TextGlyph>&& glyphs,
+                              uint8_t bpp);
+    void EndPeerSpeech(bool aborted);
+    void ApplyPeerSpeakingPolicy();
+    bool IsCurrentPeerTurn(const std::string& room_id, uint64_t turn_id) const;
 
     // Activation task (runs in background)
     void ActivationTask();

@@ -24,6 +24,16 @@ fi
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo "==> Building my-s3-diy (zh-CN)..."
+
+    # ESP-IDF may reuse esp_app_desc.c.obj during incremental builds, which
+    # keeps the old __DATE__/__TIME__ in the flashed image even though the
+    # application code changed. Remove it so each normal build reports the
+    # actual compile time of this build.
+    APP_DESC_OBJ="$REPO_ROOT/build/esp-idf/esp_app_format/CMakeFiles/__idf_esp_app_format.dir/esp_app_desc.c.obj"
+    if [[ -f "$APP_DESC_OBJ" ]]; then
+        rm -f "$APP_DESC_OBJ"
+    fi
+
     python3 scripts/build.py my-s3-diy --name my-s3-diy --language zh-CN
 else
     echo "==> SKIP_BUILD=1, using existing build/..."
