@@ -364,11 +364,6 @@ bool MqttProtocol::OpenAudioChannel() {
          * |payload payload_len|
          */
         constexpr size_t kAudioHeaderSize = 16;
-        // How many lost frames packet repetition may bridge. Three frames is
-        // 180 ms at 60 ms per frame: enough for the bursts seen in practice,
-        // short enough that a real outage does not turn into a long stretch of
-        // repeated audio.
-        constexpr uint32_t kMaxPlcFrames = 3;
         if (data.size() < kAudioHeaderSize) {
             ESP_LOGE(TAG, "Invalid audio packet size: %zu", data.size());
             return;
@@ -419,42 +414,24 @@ bool MqttProtocol::OpenAudioChannel() {
             return;
         }
 
-        // Packet loss concealment. UDP datagrams really do go missing, and the
-        // Opus decoder has no PLC mode, so a hole would otherwise play as
-        // silence. Repeat the previous frame to bridge the gap: a short repeat
-        // is far less audible than a dropout. Capped so a long outage cannot
-        // turn into a long stretch of repeated audio.
-        std::vector<std::unique_ptr<AudioStreamPacket>> fill_packets;
         {
             std::lock_guard<std::mutex> lock(channel_mutex_);
             if (sequence <= remote_sequence_) {
                 return;
             }
-            const uint32_t gap = sequence - remote_sequence_ - 1;
-            if (gap > 0 && !last_audio_payload_.empty() && on_incoming_audio_ != nullptr) {
-                const uint32_t fill_count = std::min<uint32_t>(gap, kMaxPlcFrames);
-                ESP_LOGW(TAG, "Filling %lu lost audio frame(s) with PLC (%lu repeated)", gap,
-                         fill_count);
-                fill_packets.reserve(fill_count);
-                for (uint32_t i = 0; i < fill_count; ++i) {
-                    auto fill = std::make_unique<AudioStreamPacket>();
-                    fill->sample_rate = server_sample_rate_;
-                    fill->frame_duration = server_frame_duration_;
-                    fill->timestamp = last_audio_timestamp_;
-                    fill->payload = last_audio_payload_;
-                    fill_packets.push_back(std::move(fill));
-                }
-            }
-            last_audio_payload_ = packet->payload;
-            last_audio_timestamp_ = timestamp;
             remote_sequence_ = sequence;
         }
 
+        // No packet loss concealment here on purpose. Opus frames are not
+        // idempotent: the decoder carries LPC/LTP state across frames, so
+        // feeding the previous packet again makes it predict from a state that
+        // already consumed that frame. The result is a distorted continuation
+        // rather than a clean repeat, and the corruption carries into the frames
+        // that follow - measured as playback that no longer drops out but is
+        // audibly off-pitch. esp_opus_dec has no PLC mode either, so a lost
+        // datagram is simply left as a short gap.
         last_incoming_time_ = std::chrono::steady_clock::now();
         if (on_incoming_audio_ != nullptr) {
-            for (auto& fill : fill_packets) {
-                on_incoming_audio_(std::move(fill));
-            }
             on_incoming_audio_(std::move(packet));
         }
     });
@@ -643,9 +620,6 @@ void MqttProtocol::ParseServerHello(const cJSON* root) {
         aes_nonce_ = std::move(aes_nonce);
         local_sequence_ = 0;
         remote_sequence_ = 0;
-        // Never bridge a gap with audio from the previous session.
-        last_audio_payload_.clear();
-        last_audio_timestamp_ = 0;
     }
     hello_valid_ = true;
 }

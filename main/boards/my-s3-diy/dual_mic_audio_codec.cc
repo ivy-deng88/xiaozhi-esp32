@@ -714,12 +714,29 @@ void DualMicAudioCodec::StorePlaybackReference(const int16_t* data, int samples,
     // recorded the same playback.
     const double step = (double)output_sample_rate_ / (double)input_sample_rate_;
     for (int i = 0; i < samples; ++i) {
-        const double interval_end = (double)(ref_in_count_ + 1);
+        // Emit the reference samples that belong to the playback position of
+        // data[i]. The source pair actually available at this point is
+        // (ref_last_ = data[i-1] at position ref_in_count_-1, data[i] at
+        // position ref_in_count_), so the resampler must resolve the source
+        // interval [ref_in_count_-1, ref_in_count_).
+        //
+        // The old `ref_in_count_ + 1` here was off by one source sample: the
+        // k-th emitted reference then held playback[k*step - 1] instead of
+        // playback[k*step], i.e. it LED the playback by one output sample at
+        // every point in the stream (41.7 us at 24 kHz, 0.67 input samples).
+        // A lead is worse than a lag for an adaptive echo canceller: the
+        // filter converges onto the position of maximum correlation, so a
+        // consistently slipped reference leaves a misalignment error it cannot
+        // average away, and the leftover is exactly the "AFE output louder
+        // than the microphone" residue seen during TTS. Verified with the same
+        // resampler driven by a ramp: shipped mean_err 0.99 / max_err 1.00
+        // output samples, corrected 0.00.
+        const double interval_end = (double)ref_in_count_;
         // Emit every output sample whose source position falls inside the
-        // interval [ref_in_count_, interval_end), which is exactly the pair
-        // (ref_last_, data[i]) available at this point.
+        // interval ending here, which is exactly the pair (ref_last_, data[i])
+        // available at this point.
         while (ref_out_pos_ < interval_end) {
-            const double frac = ref_out_pos_ - (double)ref_in_count_;
+            const double frac = ref_out_pos_ - (double)(ref_in_count_ - 1);
             double value = ref_last_ + (data[i] - ref_last_) * frac;
             value *= gain;
             if (!ref_delay_.empty()) {

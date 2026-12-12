@@ -146,6 +146,23 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 
     afe_config->aec_init = codec_->input_reference();
     afe_config->aec_mode = kAecMode;
+    // MUST stay VERYAGGR. 2026-12-11 this was relaxed to NORMAL to let a
+    // barge-in through, on the theory that residue leaking past the canceller
+    // is acceptable now that the server interrupts on a whitelist. It is not:
+    // with NORMAL the canceller output ran 5~20x LOUDER than its own input
+    // (`AFE input: mono rms=0` next to `AFE voice out rms=11773`, and
+    // 6359/7550 on the same phrase), i.e. the adaptive filter was free-running
+    // on residue instead of cancelling it. `AF_ECHO_FIX.md` measures the
+    // post-fix residue band as 100~1460; 7000~12000 is the pre-fix failure
+    // state, and it is what turned the server's ASR on the assistant's own
+    // reply (`>> 讲一个小红帽的故事给我听，我在呢，你想要我接着讲…`).
+    //
+    // VERYAGGR does crush near-end speech that correlates with the playback
+    // (measured 137~313 for a real "停" spoken over a reply), so barge-in
+    // cannot be recovered by tuning UPLINK_MIN_RMS_DURING_PLAYBACK alone: no
+    // single threshold separates a 1460 residue from a 313 stop word. The
+    // barge-in path needs its own detector on the pre-AFE microphone level
+    // (see the two-stage uplink gate), not a weaker canceller.
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;
@@ -518,10 +535,52 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
 
     size_t samples = result->data_size / sizeof(int16_t);
 
+    // Energy of EVERY fetch, not just the one sampled for the rms line below.
+    // That line prints one frame in sixteen: it runs once per second while
+    // fetches arrive every ~60 ms, so a short burst never appears in it. A
+    // 200 ms burst peaking at 3000 has been logged as `rms=1110`, which looks
+    // safe against UPLINK_MIN_RMS_DURING_PLAYBACK=1500 even though those frames
+    // DID pass that gate and were uploaded as speech. Peak and over-gate count
+    // are the only numbers that can explain a false interruption, so they are
+    // measured here rather than inferred from the sampled rms.
+    //
+    // One integer pass over the frame, no square root until it is needed. This
+    // runs on the audio_afe task and must stay cheap: a diagnostic that costs a
+    // second full scan per fetch (or lands inside a per-sample loop) starves
+    // the watchdog instead of measuring it.
+    static int peak_frames = 0;
+    static int peak_over_gate = 0;
+    static int32_t peak_max_rms = 0;
+    {
+        int64_t sum = 0;
+        for (size_t i = 0; i < samples; ++i) {
+            sum += static_cast<int32_t>(result->data[i]) * result->data[i];
+        }
+        const int64_t mean_ms = samples > 0 ? sum / static_cast<int64_t>(samples) : 0;
+        int32_t frame_rms = 0;
+        while (static_cast<int64_t>(frame_rms + 1) * (frame_rms + 1) <= mean_ms) {
+            ++frame_rms;
+        }
+        ++peak_frames;
+        if (frame_rms > peak_max_rms) {
+            peak_max_rms = frame_rms;
+        }
+        if (frame_rms >= UPLINK_MIN_RMS_DURING_PLAYBACK) {
+            ++peak_over_gate;
+        }
+    }
     static TickType_t last_rms_log = 0;
     const TickType_t now = xTaskGetTickCount();
     if (now - last_rms_log >= pdMS_TO_TICKS(1000)) {
         last_rms_log = now;
+        if (peak_frames > 0) {
+            ESP_LOGI(TAG, "AFE frames: peak_rms=%ld over_gate=%d/%d (gate=%d)",
+                     (long)peak_max_rms, peak_over_gate, peak_frames,
+                     UPLINK_MIN_RMS_DURING_PLAYBACK);
+            peak_frames = 0;
+            peak_over_gate = 0;
+            peak_max_rms = 0;
+        }
         float sum = 0.0f;
         for (size_t i = 0; i < samples; ++i) {
             sum += static_cast<float>(result->data[i]) * result->data[i];

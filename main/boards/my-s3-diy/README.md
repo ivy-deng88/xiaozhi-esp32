@@ -20,6 +20,10 @@ MG996 舵机做声源定位跟随。
 > **先看 [docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md)**：设备把自己说的话听回来、
 > 播报被切、说话卡顿，根因是**回声参考信号没有按音量缩放**（音量 50 时参考比
 > 喇叭实际输出响 4 倍）。改音量、改下行采样率、换 TTS 厂商之前先看这篇。
+>
+> 该文 6.1.5 节是**设备侧定版参数总表**（门限 1500 / 持续 5 帧 / VERYAGGR /
+> 尾音 400 ms），排回声和插话问题时直接查表，不用从头读。打断判定在服务端，
+> 见 `xiaozhi-esp32-server-golang` 的 `chat.interrupt_on_voice_energy`。
 
 ## 硬件速览
 
@@ -83,9 +87,11 @@ SKIP_BUILD=1 ./main/boards/my-s3-diy/flash.sh
 | 现象 | 先看 |
 | :--- | :--- |
 | 自己听自己说话 / 播报被切 | [docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md) |
+| 说话打不断 / 误打断 / 打断没反应 | [docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md) 6.1.5 节 + 服务端 `realtime_energy_interrupt_rms` |
 | 播报断续 / `wrong sequence` / `Encode queue is full` | [docs/PACKET_LOSS.md](docs/PACKET_LOSS.md) |
 | 唤醒失效、左声道满量程噪声 | [docs/HARDWARE_WIRING.md](docs/HARDWARE_WIRING.md) 的"双屏供电会污染麦克风" |
 | 屏幕全黑 / 颜色反了 / 眼睛上下颠倒 | [docs/DISPLAY.md](docs/DISPLAY.md) 的"显示排错" |
 | 舵机不动 / 转头方向反 / 停住后蜂鸣 | [docs/SERVO.md](docs/SERVO.md) |
 | 方位角乱跳 / 一直打印 `DOA suppressed` | [docs/AUDIO_DOA.md](docs/AUDIO_DOA.md) 的"左右声道增益配平"和日志 `reason` 表 |
 | 编译报 target 不匹配 | [docs/BUILD_FLASH.md](docs/BUILD_FLASH.md) 的"常见报错" |
+| "拜拜"后 goodbye 没说完就断连 | 服务端 `speakingGoodbye` 屏蔽（[docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md) 6.1.5 末节）|

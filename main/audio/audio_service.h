@@ -2,6 +2,7 @@
 #define AUDIO_SERVICE_H
 
 #include <atomic>
+#include <deque>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -53,7 +54,31 @@
 // residue during playback sits at 100~1460, a real user utterance at 11383.
 // Raise it if the assistant still interrupts itself, lower it if a quiet
 // barge-in is ignored.
-#define UPLINK_MIN_RMS_DURING_PLAYBACK 2000
+#define UPLINK_MIN_RMS_DURING_PLAYBACK 1500
+// Consecutive over-gate frames required before any of them is uploaded, while
+// the assistant is speaking. The level gate alone cannot separate a residue
+// burst from a real interruption on this board: after a near-end utterance the
+// adaptive canceller rings for a few frames and the 2026-12-11 log shows
+// peak_rms of 12000~23000 arriving on mono rms of 6~1500, i.e. the frame is
+// mostly canceller overshoot rather than speech. Those bursts are short (1-10
+// frames of 32) while a spoken "等一下停" is far longer, so persistence is the
+// discriminator. 5 frames is 300 ms of continuous speech; a transient that
+// survives 300 ms is not a transient.
+// Raise it if overshoot still gates itself through, lower it if a short
+// barge-in word ("停") starts being dropped.
+#define UPLINK_GATE_MIN_CONSECUTIVE_FRAMES 5
+// Frames held back while the persistence run is still building. Same order as
+// UPLINK_GATE_MIN_CONSECUTIVE_FRAMES, so the frames buffered while a real
+// utterance ramps up are exactly the ones that get flushed once it opens the
+// gate. One more frame than the run requirement keeps the loud frame that
+// completes the run inside the flush.
+#define kUplinkHoldFrames (UPLINK_GATE_MIN_CONSECUTIVE_FRAMES + 1)
+// Frames below this level are replaced with digital silence before upload.
+// Frames below this level are replaced with digital silence before upload.
+// Only a floor against the empty-room noise: barge-in is decided from the
+// stop-word whitelist on the server, so this must stay low enough to keep a
+// quietly spoken "停" audible. Real utterances measure 2000+ on this scale.
+#define UPLINK_SILENCE_FLOOR_RMS 600
 #define MAX_TIMESTAMPS_IN_QUEUE 3
 
 #define AUDIO_POWER_TIMEOUT_MS 15000
@@ -173,6 +198,7 @@ public:
         vad_gate_uplink_ = enabled;
         if (!enabled) {
             uplink_hold_buffer_.clear();
+            uplink_over_gate_run_ = 0;
         }
     }
 
@@ -186,6 +212,7 @@ public:
         uplink_muted_ = muted;
         if (muted) {
             uplink_hold_buffer_.clear();
+            uplink_over_gate_run_ = 0;
         }
     }
 
@@ -276,7 +303,16 @@ private:
     bool uplink_muted_ = false;
     // A few frames kept while the level gate is closed, flushed as soon as a
     // frame passes it so a real barge-in keeps its first syllables.
-    std::vector<std::vector<int16_t>> uplink_hold_buffer_;
+    // Bounded ring of frames held while a loud run is still building (see
+    // UPLINK_GATE_MIN_CONSECUTIVE_FRAMES). A deque, not a vector: the ring
+    // drops from the front when it is full, and a vector would copy the whole
+    // buffer on every erase(begin()).
+    std::deque<std::vector<int16_t>> uplink_hold_buffer_;
+    // Consecutive frames above UPLINK_MIN_RMS_DURING_PLAYBACK while the gate
+    // is closed. See UPLINK_GATE_MIN_CONSECUTIVE_FRAMES: the canceller's
+    // post-utterance overshoot can reach 23000 on a near-silent microphone, so
+    // the level alone does not mean "the user is talking".
+    int uplink_over_gate_run_ = 0;
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else

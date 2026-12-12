@@ -834,24 +834,14 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                // Full-duplex interrupt: while the server is streaming TTS the
-                // uplink stays open in realtime mode, so the server keeps
-                // transcribing whatever the user says over the playback. The
-                // first transcription of that speech is the user talking over
-                // the assistant, so stop playing and let the server answer.
-                // Auto-stop and manual-stop modes never upload while speaking,
-                // so this only fires in realtime mode. The mode is read inside
-                // the scheduled lambda, because this callback runs on the
-                // protocol thread and the mode belongs to the main task.
-                Schedule([this, display, message = std::string(text->valuestring),
+                // 不再在这里根据 stt 自行打断。打断由服务端决定：只有白名单
+                // 暂停词才发 tts stop。全双工下服务端会把回声也识别成一句 stt
+                // （实测 "好的，你让丹丹和欣欣回去。"），设备一看到 stt 就停，
+                // 服务端却还在继续推音频，状态就对不上了。
+                Schedule([display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
-                    if (listening_mode_ == kListeningModeRealtime &&
-                        GetDeviceState() == kDeviceStateSpeaking) {
-                        ESP_LOGI(TAG, "Interrupting playback: user spoke during TTS");
-                        AbortSpeaking(kAbortReasonNone);
-                    }
                 });
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
@@ -1564,8 +1554,13 @@ void Application::StartTtsEchoTailGuard() {
     }
     esp_timer_stop(tts_echo_tail_timer_);
     audio_service_.SetUplinkMuted(true);
-    ESP_ERROR_CHECK(esp_timer_start_once(tts_echo_tail_timer_, 1200 * 1000));
-    ESP_LOGI(TAG, "TTS echo tail guard started (1200 ms)");
+    // 400 ms covers the speaker tail and the AEC reference delay. It used to be
+    // 1200 ms, which hard-muted the beginning of a reply spoken right after the
+    // assistant stopped (measured: "我想听三只小猪的故事" arrived as
+    // "小猪的故事。"). The server keeps its own 3 s text guard, so the few tail
+    // frames that get through are filtered there.
+    ESP_ERROR_CHECK(esp_timer_start_once(tts_echo_tail_timer_, 400 * 1000));
+    ESP_LOGI(TAG, "TTS echo tail guard started (400 ms)");
 }
 
 void Application::CancelTtsEchoTailGuard() {

@@ -54,17 +54,17 @@
 
 见上面关于 `managed_components` 的说明。5 高于音频任务、仍低于应用主循环。
 
-### 2.5 丢包补偿（PLC）
+### 2.5 丢包补偿（PLC）——已移除
 
-`mqtt_protocol.cc`：检测到序号空洞时，用**上一帧重复填充**，最多 3 帧（180 ms）。
+`mqtt_protocol.cc` 曾实现 PLC：检测到序号空洞时用上一帧重复填充，最多 3 帧（180 ms）。
 
-```text
-W (xxxx) MQTT: Received audio packet with wrong sequence: 48, expected: 45
-W (xxxx) MQTT: Filling 3 lost audio frame(s) with PLC (3 repeated)
-```
+2026-12-12 移除。根因是 **Opus 帧不是幂等的**：解码器跨帧携带 LPC/LTP 状态，
+把上一帧再喂一次，解码器会从一个已经消化过该帧的状态继续预测，得到的不是干净重复，
+而是失真的延续，并且污染后续帧。实测表现是"播报不再断，但音调明显跑偏"。
+`esp_opus_dec` 也没有 PLC 模式可用。
 
-短重复比静音空洞听起来好得多；超过 3 帧的空洞不再填充，避免长时间重复同一段音频。
-会话重建时（`ParseServerHello`）会清空缓存，不会拿上一轮会话的音频去补。
+所以序号空洞现在直接留成一小段静音。若 `wrong sequence` 明显增多，应按下面第 4 节
+从 WiFi 信号和下行突发入手，**不要恢复 PLC**——它换来的是一种更难听的故障。
 
 ## 3. 验证
 
@@ -76,8 +76,8 @@ W (xxxx) MQTT: Filling 3 lost audio frame(s) with PLC (3 repeated)
 | `wrong sequence` | 一次对话 8 次左右 | 明显减少 |
 | 播报听感 | 偶有断续 | 连续 |
 
-`wrong sequence` 不可能完全消失——WiFi 本身会丢包。**加了 PLC 之后它不再是问题**，
-因为空洞被填上了；判断标准应该改成"听起来是否连续"，而不是"日志里有没有 warning"。
+`wrong sequence` 不可能完全消失——WiFi 本身会丢包。PLC 已移除（见 2.5），所以它
+可能再次出现；判断标准是**听起来是否连续**，而不是日志里有没有 warning。
 
 ## 4. 如果还有断续
 
@@ -87,6 +87,8 @@ W (xxxx) MQTT: Filling 3 lost audio frame(s) with PLC (3 repeated)
    `wifi:` 相关日志，或者把设备挪近路由器。
 2. **下行突发**：`tts.go` 的发送循环已经按帧时长限速，但如果网络卡顿后队列堆积，
    服务端会突发补发。可以给 `mqtt_udp` 的发送协程加最小包间隔。
+   注意 PLC 已移除，突发造成的大跳跃现在会播成一段静音，这是预期行为
+   （见 2.5 的帧非幂等说明）。
 3. **改用 WebSocket 传输**：TCP 不会丢包，但会引入队头阻塞。固件按
    `ota_->HasMqttConfig()` / `HasWebsocketConfig()` 二选一，需要同时确认服务端的
    WebSocket 路径可用。

@@ -1,5 +1,6 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <algorithm>
 #include <cstring>
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
@@ -92,6 +93,17 @@ void AudioService::Initialize(AudioCodec* codec) {
             uplink_hold_buffer_.clear();
             return;
         }
+        double sum = 0.0;
+        for (int16_t sample : data) {
+            sum += static_cast<double>(sample) * sample;
+        }
+        const double mean_square = data.empty() ? 0.0 : sum / static_cast<double>(data.size());
+        // Integer square root is enough here: the gate only compares against a
+        // coarse level, and this keeps the audio task free of libm.
+        int32_t rms = 0;
+        while ((rms + 1) * (rms + 1) <= mean_square) {
+            ++rms;
+        }
         if (vad_gate_uplink_) {
             // The AFE VAD cannot be used as a gate on this board: it reports
             // speech almost continuously (measured vad=1 with `AFE voice out
@@ -99,24 +111,27 @@ void AudioService::Initialize(AudioCodec* codec) {
             // the two cases cleanly once the echo reference is scaled correctly:
             // residue during playback measures 100~1460, a real user utterance
             // measures 11383. Frames below the floor are dropped.
-            double sum = 0.0;
-            for (int16_t sample : data) {
-                sum += static_cast<double>(sample) * sample;
-            }
-            const double mean_square = data.empty() ? 0.0 : sum / static_cast<double>(data.size());
-            // Integer square root is enough here: the gate only compares against a
-            // coarse level, and this keeps the audio task free of libm.
-            int32_t rms = 0;
-            while ((rms + 1) * (rms + 1) <= mean_square) {
-                ++rms;
-            }
+            //
+            // Persistence then decides whether the loud frames are speech. The
+            // level alone is not enough on this board: measured 2026-12-11,
+            // after a near-end utterance the adaptive canceller rings at
+            // 12000~23000 rms while the microphone feeding it reads 6~1500, so a
+            // loud frame is mostly canceller overshoot rather than the user.
+            // Those bursts last 1~10 frames out of 32, while a spoken
+            // "等一下停" spans far more, so only a sustained run opens the gate.
             if (rms < UPLINK_MIN_RMS_DURING_PLAYBACK) {
-                // Keep a couple of frames so a real utterance that starts just
-                // above the floor still reaches the server with its onset.
-                if (uplink_hold_buffer_.size() < 3) {
-                    uplink_hold_buffer_.push_back(std::move(data));
-                } else {
-                    uplink_hold_buffer_.clear();
+                uplink_over_gate_run_ = 0;
+            } else if (++uplink_over_gate_run_ < UPLINK_GATE_MIN_CONSECUTIVE_FRAMES) {
+                // Not yet speech: keep this frame, and only this frame, because
+                // a real utterance starts quietly and the server must hear the
+                // onset that precedes the loud part. Dropping the held frames
+                // here (the old "clear when full" rule) threw away exactly the
+                // syllable the user spoke first.
+                // The buffer is a bounded ring: kHoldFrames entries, oldest
+                // first, so it costs at most 300 ms of PCM and never grows.
+                uplink_hold_buffer_.push_back(std::move(data));
+                if (uplink_hold_buffer_.size() > kUplinkHoldFrames) {
+                    uplink_hold_buffer_.pop_front();
                 }
                 return;
             }
@@ -124,6 +139,11 @@ void AudioService::Initialize(AudioCodec* codec) {
                 PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(pending));
             }
             uplink_hold_buffer_.clear();
+        } else if (rms < UPLINK_SILENCE_FLOOR_RMS) {
+            // Keep the 60 ms cadence but send silence: dropping the frame would
+            // also stop the server VAD from aging the utterance out, and sending
+            // the residual lets it latch on and hallucinate a user turn.
+            std::fill(data.begin(), data.end(), 0);
         }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });

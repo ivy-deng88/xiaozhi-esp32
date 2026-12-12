@@ -57,11 +57,6 @@ private:
     int udp_port_;
     uint32_t local_sequence_;
     uint32_t remote_sequence_;
-    // Last downlink packet that was handed to the application, kept so a
-    // sequence gap can be filled instead of leaving a hole in the audio.
-    // Guarded by channel_mutex_.
-    std::vector<uint8_t> last_audio_payload_;
-    uint32_t last_audio_timestamp_ = 0;
     esp_timer_handle_t reconnect_timer_;
 
     struct ProbeChannel {

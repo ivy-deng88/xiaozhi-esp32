@@ -8,7 +8,13 @@
                 "CONFIG_OLED_SSD1306_128X32=y",
                 "CONFIG_USE_DEVICE_AEC=y",
                 "CONFIG_USE_LOW_COST_DEVICE_AEC=y",
-                "CONFIG_OTA_URL=\"http://192.168.31.163:8989/xiaozhi/ota/\""
+                "CONFIG_OTA_URL=\"http://192.168.31.163:8989/xiaozhi/ota/\"",
+
+                "CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10",
+                "CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32",
+                "CONFIG_ESP_WIFI_RX_BA_WIN=6",
+                "CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=32",
+                "CONFIG_LWIP_UDP_RECVMBOX_SIZE=32"
             ]
         }
     ]

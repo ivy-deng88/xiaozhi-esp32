@@ -156,6 +156,17 @@
 // (measured 2026-12-09: `AFE voice out rms` 9000-19000 during TTS with
 // `vad=1`, and the ASR transcribing the assistant's own sentences back as
 // user input).
+//
+// Why 0 is exactly right here (2026-12-11, from the DMA geometry rather than
+// by trial): one Write() carries a 60 ms Opus frame = 1440 frames at 24 kHz,
+// and the DMA ring holds exactly AUDIO_CODEC_DMA_DESC_NUM x AUDIO_CODEC_DMA_FRAME_NUM
+// = 6 x 240 = 1440 frames. A blocking i2s_channel_write() therefore cannot
+// return until the whole descriptor ring has been drained, so by the time
+// StorePlaybackReference() runs, the first sample of that chunk is about to
+// leave the DMA. The residual skew is at most ONE descriptor = 10 ms, which is
+// what the 2026-12-09 sweep (0 better than 60) actually measured. Do not add
+// delay here on "DMA buffering" grounds alone; the number that matters is
+// whether one Write() equals the whole DMA capacity, and it does.
 // Sweep 0 / 10 / 30 / 60 only if the DMA descriptor geometry changes.
 #define DUAL_MIC_REF_DELAY_MS 0
 
