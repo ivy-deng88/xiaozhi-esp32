@@ -126,8 +126,7 @@ private:
         ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
     }
 
-    esp_lcd_panel_handle_t CreateEyePanel(gpio_num_t cs) {
-        esp_lcd_panel_io_handle_t panel_io = nullptr;
+    esp_lcd_panel_handle_t CreateEyePanel(gpio_num_t cs, esp_lcd_panel_io_handle_t& panel_io) {
         esp_lcd_panel_handle_t panel = nullptr;
 
         esp_lcd_panel_io_spi_config_t io_config = {};
@@ -135,7 +134,9 @@ private:
         io_config.dc_gpio_num = EYE_SPI_DC_PIN;
         io_config.spi_mode = 0;
         io_config.pclk_hz = EYE_SPI_CLOCK_HZ;
-        io_config.trans_queue_depth = 10;
+        // One transaction descriptor per panel. Buffer lifetime is enforced
+        // separately by DualEyeDisplay's on_color_trans_done callback.
+        io_config.trans_queue_depth = 1;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
         // The eye framebuffers live in PSRAM. Without this flag the SPI driver
@@ -158,9 +159,11 @@ private:
     }
 
     std::unique_ptr<DualEyeDisplay> CreateEyeDisplay() {
-        esp_lcd_panel_handle_t left = CreateEyePanel(EYE_LEFT_CS_PIN);
+        esp_lcd_panel_io_handle_t left_io = nullptr;
+        esp_lcd_panel_io_handle_t right_io = nullptr;
+        esp_lcd_panel_handle_t left = CreateEyePanel(EYE_LEFT_CS_PIN, left_io);
 #if EYE_RIGHT_ENABLED
-        esp_lcd_panel_handle_t right = CreateEyePanel(EYE_RIGHT_CS_PIN);
+        esp_lcd_panel_handle_t right = CreateEyePanel(EYE_RIGHT_CS_PIN, right_io);
 #else
         esp_lcd_panel_handle_t right = nullptr;
         ESP_LOGI(TAG, "Single-eye bring-up: right panel disabled");
@@ -192,7 +195,8 @@ private:
             ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
         }
 
-        return std::make_unique<DualEyeDisplay>(left, right, EYE_LCD_WIDTH, EYE_LCD_HEIGHT);
+        return std::make_unique<DualEyeDisplay>(left, right, EYE_LCD_WIDTH, EYE_LCD_HEIGHT,
+                                                left_io, right_io);
     }
 
     // ------------------------------------------------------------ eye skins
@@ -225,17 +229,20 @@ private:
 
         mcp_server.AddTool(
             "self.eye.set_emotion",
-            "临时切换双眼表情，持续数秒后自动恢复。视觉状态只有 default/喜/怒/哀/乐；"
-            "happy/angry/sad/laughing 等旧表情名会自动映射到这五种状态。",
+            "临时切换双眼表情，持续数秒后自动恢复。12 种视觉状态：neutral(默认)/喜/乐/怒/哀/"
+            "思考/惊/困放松/爱(loving)/困惑/害羞/调皮(wink)；happy/angry/sad/laughing/loving/"
+            "confused/embarrassed/winking 等表情名都可直接使用。",
             PropertyList({
                 Property("emotion", kPropertyTypeString, std::string("neutral")),
                 Property("duration_ms", kPropertyTypeInteger, 3000, 200, 10000),
+                Property("intensity", kPropertyTypeInteger, 80, 0, 100),
             }),
             [this](const PropertyList& properties) -> ReturnValue {
                 auto emotion = properties["emotion"].value<std::string>();
                 int duration_ms = properties["duration_ms"].value<int>();
-                Application::GetInstance().Schedule([this, emotion, duration_ms]() {
-                    display_->eyes()->SetEmotion(emotion.c_str(), duration_ms);
+                int intensity = properties["intensity"].value<int>();
+                Application::GetInstance().Schedule([this, emotion, duration_ms, intensity]() {
+                    display_->eyes()->SetEmotion(emotion.c_str(), duration_ms, intensity / 100.0f);
                 });
                 return true;
             });

@@ -18,21 +18,28 @@ const EyeStyle kDefault = {
     .iris_ring = RGB565(14, 34, 82),
     .pupil = RGB565(6, 8, 14),
     .highlight = RGB565(255, 255, 255),
-    .eyelid = RGB565(28, 22, 26),
+    // Mid-tone "skin"/hood colour: the Larva-style hood and face plate need
+    // to read against the black background, so this is deliberately much
+    // lighter than the old near-black blink colour. Warm grey rather than
+    // purple: on the real panels the old (92,70,96) rendered as a bright
+    // lavender target disc around the sclera.
+    .eyelid = RGB565(96, 86, 90),
 };
 
 // Dark: black sclera with a red iris (robot / terminator look).
 const EyeStyle kDark = {
     .name = "dark",
     .background = RGB565(0, 0, 0),
-    .sclera = RGB565(24, 24, 28),
-    .sclera_edge = RGB565(10, 10, 12),
+    // Not pure black any more: with the Larva oval the eyeball silhouette
+    // has to read against the dark-red face plate.
+    .sclera = RGB565(38, 38, 46),
+    .sclera_edge = RGB565(64, 64, 76),
     .iris = RGB565(198, 32, 28),
     .iris_inner = RGB565(240, 96, 52),
     .iris_ring = RGB565(72, 6, 6),
     .pupil = RGB565(4, 0, 0),
     .highlight = RGB565(255, 220, 200),
-    .eyelid = RGB565(12, 12, 14),
+    .eyelid = RGB565(64, 20, 24),
 };
 
 // Cute: white sclera with a pink iris.
@@ -46,7 +53,7 @@ const EyeStyle kCute = {
     .iris_ring = RGB565(96, 24, 64),
     .pupil = RGB565(14, 6, 12),
     .highlight = RGB565(255, 250, 255),
-    .eyelid = RGB565(30, 20, 28),
+    .eyelid = RGB565(96, 58, 84),
 };
 
 const EyeStyle* const kStyles[] = {&kDefault, &kDark, &kCute};

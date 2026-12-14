@@ -48,6 +48,16 @@ public:
     // an unsupported operation. For asynchronous displays, true does not promise that the
     // physical refresh has already completed. Callers are free to ignore the result.
     virtual bool SetEmotion(const char* emotion);
+    // Extended form used by the "llm" protocol message: duration_ms <= 0 and
+    // intensity < 0 mean "use the display's own default". Displays that do
+    // not care about duration/intensity simply ignore them; the default
+    // implementation forwards to the one-argument form so existing
+    // implementations keep working unchanged.
+    virtual bool SetEmotion(const char* emotion, int duration_ms, float intensity) {
+        (void)duration_ms;
+        (void)intensity;
+        return SetEmotion(emotion);
+    }
     virtual void SetChatMessage(const char* role, const char* content);
     // Remove a matching message without clearing newer content, when supported.
     virtual void RemoveChatMessage(const char* role, const char* content) {}

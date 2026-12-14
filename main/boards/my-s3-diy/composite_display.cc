@@ -54,14 +54,13 @@ void CompositeDisplay::SetStatus(const char* status) {
         eyes_->SetMode(EyeMode::kSpeaking);
     } else if (strcmp(status, Lang::Strings::STANDBY) == 0) {
         eyes_->SetMode(EyeMode::kIdle);
-    } else if (strcmp(status, Lang::Strings::CONNECTING) == 0 ||
-               strcmp(status, Lang::Strings::ACTIVATION) == 0 ||
-               strcmp(status, Lang::Strings::CHECKING_NEW_VERSION) == 0 ||
-               strcmp(status, Lang::Strings::LOADING_PROTOCOL) == 0 ||
-               strcmp(status, Lang::Strings::REGISTERING_NETWORK) == 0 ||
-               strcmp(status, Lang::Strings::DETECTING_MODULE) == 0) {
-        eyes_->SetMode(EyeMode::kThinking);
     }
+    // Audio-active freeze: while TTS plays (SPEAKING status) the eyes hold
+    // pose with no blink/wander renders - expression snap frames at
+    // trigger moments still render (1 frame each), everything else is
+    // static, so the eye task takes ~no CPU away from the audio chain.
+    // Released on any other status (listening/idle/...).
+    eyes_->SetFrozen(strcmp(status, Lang::Strings::SPEAKING) == 0);
 }
 
 void CompositeDisplay::ShowNotification(const char* notification, int duration_ms) {
@@ -71,17 +70,6 @@ void CompositeDisplay::ShowNotification(const char* notification, int duration_m
 }
 
 void CompositeDisplay::SetChatMessage(const char* role, const char* content) {
-    // The server sends the recognised user sentence (STT) right before it
-    // starts thinking about the reply. Use that moment for the thinking
-    // animation; the firmware has no explicit "thinking" device state.
-    if (eyes_ != nullptr && role != nullptr && strcmp(role, "user") == 0 && content != nullptr &&
-        content[0] != '\0') {
-        eyes_->SetMode(EyeMode::kThinking);
-        // Show the thinking pose immediately instead of waiting for the
-        // server's llm.emotion; a later emotion will override it.
-        eyes_->SetEmotion("thinking", 2500);
-    }
-
     // Streaming user/assistant subtitles are deliberately kept off the OLED:
     // they are the high-frequency path that competes with the eye renderer.
     // System messages are rare and still useful for setup/error feedback.
@@ -107,6 +95,16 @@ bool CompositeDisplay::SetEmotion(const char* emotion) {
         return eyes_->SetEmotion(emotion);
     }
     return false;
+}
+
+bool CompositeDisplay::SetEmotion(const char* emotion, int duration_ms, float intensity) {
+    if (eyes_ == nullptr) {
+        return false;
+    }
+    if (duration_ms <= 0 && intensity < 0.0f) {
+        return eyes_->SetEmotion(emotion);
+    }
+    return eyes_->SetEmotion(emotion, duration_ms, intensity);
 }
 
 void CompositeDisplay::SetTheme(Theme* theme) {

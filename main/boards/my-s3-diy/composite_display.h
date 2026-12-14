@@ -29,6 +29,7 @@ public:
     void RemoveChatMessage(const char* role, const char* content) override;
     void ClearChatMessages() override;
     bool SetEmotion(const char* emotion) override;
+    bool SetEmotion(const char* emotion, int duration_ms, float intensity) override;
     void SetTheme(Theme* theme) override;
     void UpdateStatusBar(bool update_all = false) override;
     void SetPowerSaveMode(bool on) override;
