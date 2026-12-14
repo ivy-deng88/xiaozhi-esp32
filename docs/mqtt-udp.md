@@ -189,6 +189,24 @@ Semantics match the WebSocket protocol. Supported types:
 - **Goodbye** - server-initiated shutdown of the audio session. The device responds by closing the UDP channel without sending its own goodbye.
 - **Custom** (optional, enabled via `CONFIG_RECEIVE_CUSTOM_MESSAGE`).
 
+#### Device lifecycle events (Device -> Server)
+
+On MQTT connect the device publishes an application-level online event so
+the server console can show it as online and pre-warm MCP without waiting
+for a wake hello (the `Mqtt` abstraction has no Last-Will support, so
+`offline` is best-effort on graceful teardown and the server additionally
+cleans up stale transports after a grace period):
+
+- Topic: `<publish_topic prefix>_server/lifecycle`, e.g.
+  `/p2p/device_public/_server/lifecycle`
+- Payload:
+  ```json
+  {"type": "mqtt_lifecycle", "device_id": "<mac>", "state": "online",
+   "client_id": "<mqtt client id>", "ts": 0}
+  ```
+  `ts` is deliberately 0: the server substitutes its own clock, since the
+  device clock may be unsynced right after boot.
+
 Example alert:
 ```json
 {

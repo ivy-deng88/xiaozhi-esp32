@@ -2,6 +2,7 @@
 #include "application.h"
 #include "board.h"
 #include "settings.h"
+#include "system_info.h"
 
 #include <esp_log.h>
 #include <esp_random.h>
@@ -63,6 +64,9 @@ MqttProtocol::~MqttProtocol() {
         }
     }
     udp.reset();
+    if (mqtt_ != nullptr && mqtt_->IsConnected()) {
+        PublishLifecycle("offline");
+    }
     mqtt_.reset();
 
     {
@@ -93,6 +97,7 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     auto password = settings.GetString("password");
     int keepalive_interval = settings.GetInt("keepalive", 240);
     publish_topic_ = settings.GetString("publish_topic");
+    mqtt_client_id_ = client_id;
 
     if (endpoint.empty()) {
         ESP_LOGW(TAG, "MQTT endpoint is not specified");
@@ -120,6 +125,7 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             on_connected_();
         }
         esp_timer_stop(reconnect_timer_);
+        PublishLifecycle("online");
     });
 
     mqtt_->OnMessage([this](const std::string& topic, const std::string& payload) {
@@ -196,6 +202,37 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
 
     ESP_LOGI(TAG, "Connected to endpoint");
     return true;
+}
+
+void MqttProtocol::PublishLifecycle(const char* state) {
+    if (mqtt_ == nullptr || publish_topic_.empty()) {
+        return;
+    }
+    const size_t pos = publish_topic_.find_last_of('/');
+    std::string topic = (pos == std::string::npos ? std::string("/p2p/device_public/")
+                                                   : publish_topic_.substr(0, pos + 1)) +
+                        "_server/lifecycle";
+
+    cJSON* root = cJSON_CreateObject();
+    if (root == nullptr) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "type", "mqtt_lifecycle");
+    cJSON_AddStringToObject(root, "device_id", SystemInfo::GetMacAddress().c_str());
+    cJSON_AddStringToObject(root, "state", state);
+    cJSON_AddStringToObject(root, "client_id", mqtt_client_id_.c_str());
+    // ts=0: the server substitutes its own clock. The device clock may be
+    // unsynced right after boot, and a stale device timestamp would be
+    // rejected by the server's monotonic lifecycle dedup.
+    cJSON_AddNumberToObject(root, "ts", 0);
+    char* payload = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (payload == nullptr) {
+        return;
+    }
+    mqtt_->Publish(topic, payload, 1);
+    ESP_LOGI(TAG, "Published lifecycle %s to %s", state, topic.c_str());
+    cJSON_free(payload);
 }
 
 bool MqttProtocol::SendText(const std::string& text) {

@@ -847,9 +847,29 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
+                // Optional extensions: "emotion_intensity" (0..100 percent,
+                // or a 0..1 fraction) and "duration_ms". Absent fields keep
+                // the display's per-expression defaults.
+                float intensity = -1.0f;
+                auto intensity_item = cJSON_GetObjectItem(root, "emotion_intensity");
+                if (cJSON_IsNumber(intensity_item)) {
+                    double v = intensity_item->valuedouble;
+                    intensity = (float)(v > 1.0 ? v / 100.0 : v);
+                    if (intensity < 0.0f) {
+                        intensity = -1.0f;
+                    } else if (intensity > 1.0f) {
+                        intensity = 1.0f;
+                    }
+                }
+                int duration_ms = 0;
+                auto duration_item = cJSON_GetObjectItem(root, "duration_ms");
+                if (cJSON_IsNumber(duration_item) && duration_item->valueint > 0) {
+                    duration_ms = duration_item->valueint;
+                }
                 ESP_LOGI(TAG, "LLM emotion: %s", emotion->valuestring);
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
-                    display->SetEmotion(emotion_str.c_str());
+                Schedule([display, emotion_str = std::string(emotion->valuestring), duration_ms,
+                          intensity]() {
+                    display->SetEmotion(emotion_str.c_str(), duration_ms, intensity);
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
@@ -940,6 +960,23 @@ void Application::HandlePeerMessage(const cJSON* root) {
     }
     std::string text = GetPeerJsonString(root, "text", 2048);
 
+    // Speaker emotion rides along on sentence_start so listeners can mirror
+    // it while showing the subtitle. Same optional intensity encoding as
+    // the "llm" message (0..100 percent, or a 0..1 fraction); absent keeps
+    // the display's per-expression default.
+    std::string peer_emotion = GetPeerJsonString(root, "emotion", 64);
+    float peer_intensity = -1.0f;
+    auto peer_intensity_item = cJSON_GetObjectItem(root, "emotion_intensity");
+    if (cJSON_IsNumber(peer_intensity_item)) {
+        double v = peer_intensity_item->valuedouble;
+        peer_intensity = (float)(v > 1.0 ? v / 100.0 : v);
+        if (peer_intensity < 0.0f) {
+            peer_intensity = -1.0f;
+        } else if (peer_intensity > 1.0f) {
+            peer_intensity = 1.0f;
+        }
+    }
+
     std::vector<TextGlyph> glyphs;
     uint8_t bpp = 0;
     if (action == "sentence_start") {
@@ -948,11 +985,17 @@ void Application::HandlePeerMessage(const cJSON* root) {
 
     Schedule([this, action = std::move(action), room_id = std::move(room_id), turn_id,
               speaker_id = std::move(speaker_id), speaker_name = std::move(speaker_name),
-              text = std::move(text), glyphs = std::move(glyphs), bpp]() mutable {
+              text = std::move(text), peer_emotion = std::move(peer_emotion),
+              peer_intensity, glyphs = std::move(glyphs), bpp]() mutable {
         if (action == "start") {
             BeginPeerSpeech(room_id, turn_id, speaker_id, speaker_name);
         } else if (action == "sentence_start") {
             UpdatePeerSpeechText(room_id, turn_id, text, std::move(glyphs), bpp);
+            if (!peer_emotion.empty()) {
+                if (auto display = Board::GetInstance().GetDisplay()) {
+                    display->SetEmotion(peer_emotion.c_str(), 0, peer_intensity);
+                }
+            }
         } else if (action == "stop") {
             if (IsCurrentPeerTurn(room_id, turn_id)) {
                 EndPeerSpeech(false);

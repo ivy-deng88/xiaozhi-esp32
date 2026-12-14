@@ -12,13 +12,76 @@
 
 #define TAG "WS"
 
-WebsocketProtocol::WebsocketProtocol() { event_group_handle_ = xEventGroupCreate(); }
+// Standby reconnect cadence. The connection is established at Start() and
+// kept across conversations so the device is online (and MCP remains
+// usable from the console) without a wake-up hello first.
+#define WEBSOCKET_RECONNECT_INTERVAL_MS 5000
 
-WebsocketProtocol::~WebsocketProtocol() { vEventGroupDelete(event_group_handle_); }
+WebsocketProtocol::WebsocketProtocol() {
+    event_group_handle_ = xEventGroupCreate();
+
+    esp_timer_create_args_t reconnect_timer_args = {
+        .callback =
+            [](void* arg) {
+                WebsocketProtocol* protocol = (WebsocketProtocol*)arg;
+                auto alive = protocol->alive_;
+                Application::GetInstance().Schedule([protocol, alive]() {
+                    if (*alive) {
+                        protocol->TryReconnect();
+                    }
+                });
+            },
+        .arg = this,
+    };
+    esp_timer_create(&reconnect_timer_args, &reconnect_timer_);
+}
+
+WebsocketProtocol::~WebsocketProtocol() {
+    *alive_ = false;
+    keepalive_enabled_ = false;
+    if (reconnect_timer_ != nullptr) {
+        esp_timer_stop(reconnect_timer_);
+        esp_timer_delete(reconnect_timer_);
+        reconnect_timer_ = nullptr;
+    }
+    websocket_.reset();
+    vEventGroupDelete(event_group_handle_);
+}
 
 bool WebsocketProtocol::Start() {
-    // Only connect to server when audio channel is needed
+    keepalive_enabled_ = true;
+    if (websocket_ != nullptr && websocket_->IsConnected() && hello_completed_) {
+        return true;
+    }
+    // Connect + hello now instead of lazily at wake: the server marks the
+    // device online on connect and initializes MCP on hello, so both work
+    // in standby. Failure is not fatal - OpenAudioChannel retries on wake
+    // and the reconnect timer keeps trying in the background.
+    if (ConnectAndHello()) {
+        ESP_LOGI(TAG, "Websocket connected at startup, standby keepalive active");
+        return true;
+    }
+    ESP_LOGW(TAG, "Websocket startup connect failed, will retry in background");
+    ScheduleReconnect();
     return true;
+}
+
+void WebsocketProtocol::ScheduleReconnect() {
+    if (reconnect_timer_ != nullptr && keepalive_enabled_ && *alive_) {
+        esp_timer_start_once(reconnect_timer_, WEBSOCKET_RECONNECT_INTERVAL_MS * 1000);
+    }
+}
+
+void WebsocketProtocol::TryReconnect() {
+    if (!keepalive_enabled_ || !*alive_) {
+        return;
+    }
+    if (websocket_ != nullptr && websocket_->IsConnected() && hello_completed_) {
+        return;
+    }
+    if (!ConnectAndHello()) {
+        ScheduleReconnect();
+    }
 }
 
 bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
@@ -68,15 +131,57 @@ bool WebsocketProtocol::SendText(const std::string& text) {
 }
 
 bool WebsocketProtocol::IsAudioChannelOpened() const {
-    return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_ && !IsTimeout();
+    return audio_channel_open_ && websocket_ != nullptr && websocket_->IsConnected() &&
+           !error_occurred_ && !IsTimeout();
 }
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
-    (void)send_goodbye;  // Websocket doesn't need to send goodbye message
-    websocket_.reset();
+    const bool was_open = audio_channel_open_;
+    audio_channel_open_ = false;
+
+    // End the conversation but keep the connection (and hello session) for
+    // standby reuse. The server treats goodbye as "reset to silent" and
+    // retains the session briefly, so the next wake can continue on the
+    // same connection. Only send goodbye when the client initiates the
+    // close - if the server already sent goodbye, don't ping-pong.
+    if (send_goodbye && websocket_ != nullptr && websocket_->IsConnected()) {
+        std::string message = "{";
+        message += "\"session_id\":\"" + session_id_ + "\",";
+        message += "\"type\":\"goodbye\"";
+        message += "}";
+        SendText(message);
+    }
+
+    if (was_open && on_audio_channel_closed_ != nullptr) {
+        on_audio_channel_closed_();
+    }
 }
 
 bool WebsocketProtocol::OpenAudioChannel() {
+    error_occurred_ = false;
+
+    // Reuse the standby keepalive connection when it is healthy.
+    if (websocket_ != nullptr && websocket_->IsConnected() && hello_completed_ &&
+        !IsTimeout()) {
+        audio_channel_open_ = true;
+        if (on_audio_channel_opened_ != nullptr) {
+            on_audio_channel_opened_();
+        }
+        return true;
+    }
+
+    if (!ConnectAndHello()) {
+        return false;
+    }
+
+    audio_channel_open_ = true;
+    if (on_audio_channel_opened_ != nullptr) {
+        on_audio_channel_opened_();
+    }
+    return true;
+}
+
+bool WebsocketProtocol::ConnectAndHello() {
     Settings settings("websocket", false);
     std::string url = settings.GetString("url");
     std::string token = settings.GetString("token");
@@ -85,7 +190,12 @@ bool WebsocketProtocol::OpenAudioChannel() {
         version_ = version;
     }
 
-    error_occurred_ = false;
+    if (websocket_ != nullptr) {
+        websocket_.reset();
+    }
+    hello_completed_ = false;
+    audio_channel_open_ = false;
+    xEventGroupClearBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
 
     auto network = Board::GetInstance().GetNetwork();
     websocket_ = network->CreateWebSocket(1);
@@ -160,8 +270,11 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     // Callbacks run on the transport's receive task, which on 4G modems is the
     // AT event task and cannot send, so the Pong is sent from the main task.
+    // A ping also counts as activity: otherwise an idle keepalive connection
+    // (ping-only traffic) would trip the 120 s IsTimeout() check at wake.
     std::weak_ptr<WebSocket> weak_websocket = websocket_;
-    websocket_->OnPing([weak_websocket](const char* data, size_t len) {
+    websocket_->OnPing([this, weak_websocket](const char* data, size_t len) {
+        last_incoming_time_ = std::chrono::steady_clock::now();
         Application::GetInstance().Schedule([weak_websocket, payload = std::string(data, len)]() {
             if (auto websocket = weak_websocket.lock()) {
                 websocket->SendPong(payload.data(), payload.size());
@@ -171,9 +284,13 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     websocket_->OnDisconnected([this]() {
         ESP_LOGI(TAG, "Websocket disconnected");
-        if (on_audio_channel_closed_ != nullptr) {
+        hello_completed_ = false;
+        const bool was_open = audio_channel_open_;
+        audio_channel_open_ = false;
+        if (was_open && on_audio_channel_closed_ != nullptr) {
             on_audio_channel_closed_();
         }
+        ScheduleReconnect();
     });
 
     ESP_LOGI(TAG, "Connecting to websocket server: %s with version: %d", url.c_str(), version_);
@@ -181,12 +298,14 @@ bool WebsocketProtocol::OpenAudioChannel() {
         ESP_LOGE(TAG, "Failed to connect to websocket server: %s",
                  connected.error().ToString().c_str());
         SetError(Lang::Strings::SERVER_NOT_CONNECTED, url);
+        websocket_.reset();
         return false;
     }
 
     // Send hello message to describe the client
     auto message = GetHelloMessage();
     if (!SendText(message)) {
+        websocket_.reset();
         return false;
     }
 
@@ -197,14 +316,11 @@ bool WebsocketProtocol::OpenAudioChannel() {
     if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT)) {
         ESP_LOGE(TAG, "Failed to receive server hello");
         SetError(Lang::Strings::SERVER_TIMEOUT);
+        websocket_.reset();
         return false;
     }
 
-    if (on_audio_channel_opened_ != nullptr) {
-        on_audio_channel_opened_();
-    }
-
-    return true;
+    return hello_completed_;
 }
 
 std::string WebsocketProtocol::GetHelloMessage() {
@@ -256,5 +372,6 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
         }
     }
 
+    hello_completed_ = true;
     xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
 }

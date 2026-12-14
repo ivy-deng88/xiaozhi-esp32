@@ -42,6 +42,7 @@ private:
     EventGroupHandle_t event_group_handle_;
 
     std::string publish_topic_;
+    std::string mqtt_client_id_;
 
     mutable std::mutex channel_mutex_;
     std::mutex crypto_mutex_;
@@ -80,6 +81,13 @@ private:
     void ReceivePong(const std::shared_ptr<ProbeChannel>& channel, const std::string& data);
 
     bool StartMqttClient(bool report_error = false);
+    // Publish an application-level lifecycle event (online/offline) to the
+    // server's lifecycle topic so the console can show the device as online
+    // and pre-warm MCP as soon as MQTT connects, without waiting for a wake
+    // hello. The Mqtt abstraction has no Last-Will support, so offline is
+    // best-effort on graceful teardown; the server also dedups and cleans
+    // up stale transports after a grace period.
+    void PublishLifecycle(const char* state);
     void ParseServerHello(const cJSON* root);
     bool DecodeHexString(const std::string& hex_string, std::string& decoded);
     bool CryptAesCtr(const uint8_t* input, size_t input_size, const uint8_t* nonce,

@@ -241,6 +241,25 @@ WebSocket text frames carry JSON. The most common `"type"` values and their sema
 3. **LLM**
    - `{"session_id": "xxx", "type": "llm", "emotion": "happy", "text": "😀"}`
    - Tells the device to update the emotion / facial expression on the UI.
+   - Connection lifecycle: the device connects and sends hello at startup
+     and keeps the connection open in standby (server ping/pong heartbeat
+     counts as activity). Wake-up reuses the connection (listen start
+     only, no new hello unless the connection dropped or timed out);
+     conversation end sends `goodbye` without disconnecting, and the
+     server retains the session briefly for continuation. Unexpected
+     disconnects trigger an automatic reconnect + fresh hello. This is
+     what makes the device show as online and its MCP tools callable from
+     the console before any wake-up, mirroring the MQTT lifecycle events
+     in [mqtt-udp.md](mqtt-udp.md).
+   - Optional extensions: `"emotion_intensity"` (0–100 percent, or a 0–1
+     fraction) scales how strongly the expression is performed, and
+     `"duration_ms"` how long it is held. When absent, the display's
+     per-expression defaults apply. Displays that ignore them keep working
+     via the default `Display::SetEmotion(emotion, duration_ms, intensity)`
+     forwarding to the one-argument form. The Go server
+     (`xiaozhi-esp32-server-golang`) derives these from a
+     `[[emo:<emotion>:<intensity>]]` marker the LLM emits at the start of
+     its reply; the marker is stripped server-side and never spoken.
 
 4. **TTS**
    - `{"session_id": "xxx", "type": "tts", "state": "start"}`: the server is about to stream TTS audio. The device transitions to the speaking state.
