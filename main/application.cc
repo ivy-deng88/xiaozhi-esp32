@@ -420,10 +420,21 @@ void Application::Run() {
                     (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - speaking_since_ms_;
                 const uint32_t limit_ms = tts_stream_active_ ? 15000 : 3000;
                 if (elapsed_ms > limit_ms) {
-                    ESP_LOGW(TAG, "no audio %u ms into Speaking, falling back to listening",
-                             (unsigned)elapsed_ms);
                     tts_stream_active_ = false;
-                    SetDeviceState(kDeviceStateListening);
+                    if (idle_after_tts_stop_) {
+                        // Server already asked for idle (listen/stop) while
+                        // this zero-audio turn was stuck in Speaking; honor
+                        // it instead of dumping the user into Listening,
+                        // where room echo becomes a phantom conversation.
+                        idle_after_tts_stop_ = false;
+                        ESP_LOGW(TAG, "no audio %u ms into Speaking, falling back to idle",
+                                 (unsigned)elapsed_ms);
+                        SetDeviceState(kDeviceStateIdle);
+                    } else {
+                        ESP_LOGW(TAG, "no audio %u ms into Speaking, falling back to listening",
+                                 (unsigned)elapsed_ms);
+                        SetDeviceState(kDeviceStateListening);
+                    }
                 }
             }
 
@@ -829,7 +840,8 @@ void Application::InitializeProtocol() {
                         // silent until the next reboot.
                         const uint32_t now_ms =
                             (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-                        if (audio_service_.GetPlaybackCount() == speaking_playback_mark_ &&
+                        if (!idle_after_tts_stop_ &&
+                            audio_service_.GetPlaybackCount() == speaking_playback_mark_ &&
                             now_ms - speaking_since_ms_ < 2000) {
                             ESP_LOGW(TAG,
                                      "ignoring premature tts stop (no audio played, %u ms in)",
@@ -872,7 +884,14 @@ void Application::InitializeProtocol() {
                                      (unsigned)audio_service_.GetPushWaitCount());
                         }
                         tts_stream_active_ = false;
-                        if (listening_mode_ == kListeningModeManualStop) {
+                        if (idle_after_tts_stop_ ||
+                            listening_mode_ == kListeningModeManualStop) {
+                            // Server asked for idle via listen/stop (e.g. the
+                            // discussion-stop notice just finished): honor it
+                            // over the auto-listen default. Buffered audio
+                            // keeps playing out; the mic assumptions of the
+                            // Listening entry (uplink open) never happen.
+                            idle_after_tts_stop_ = false;
                             CancelTtsEchoTailGuard();
                             tts_echo_tail_pending_ = false;
                             SetDeviceState(kDeviceStateIdle);
@@ -997,7 +1016,15 @@ void Application::InitializeProtocol() {
                 // listening and treating room echo as user input. The
                 // preceding tts stop (same connection, sent first) has
                 // already moved us to Listening, so this lands in that state.
-                Schedule([this]() { HandleStopListeningEvent(); });
+                // Set the sticky flag too: if a notice turn ("讨论已停止")
+                // is still to play after this, its tts stop must end in idle
+                // rather than re-entering listening, otherwise both devices
+                // stay in realtime listening and echo each other's TTS into
+                // a fresh round of mutual dialogue.
+                Schedule([this]() {
+                    idle_after_tts_stop_ = true;
+                    HandleStopListeningEvent();
+                });
             }
         } else {
             ESP_LOGW(TAG, "Unknown message type: %s", type->valuestring);
@@ -1406,6 +1433,15 @@ void Application::HandleStopListeningEvent() {
             protocol_->SendStopListening();
         }
         SetDeviceState(kDeviceStateIdle);
+    } else if (state == kDeviceStateSpeaking && !peer_speaking_) {
+        // The preceding tts stop can be swallowed by the premature-stop
+        // guard when a turn was canceled before producing any audio (server
+        // discussion stop during LLM generation): we are stuck in Speaking
+        // while the server already moved on. The listen stop is explicit,
+        // so go idle now; buffered tail audio still plays out because the
+        // decoder is not reset on this transition.
+        ESP_LOGW(TAG, "listen stop while Speaking (no-audio turn?), going idle");
+        SetDeviceState(kDeviceStateIdle);
     }
 }
 
@@ -1438,6 +1474,7 @@ void Application::HandleWakeWordDetectedEvent() {
             ;
 
         if (state == kDeviceStateListening) {
+            idle_after_tts_stop_ = false;
             protocol_->SendStartListening(GetDefaultListeningMode());
             audio_service_.ResetDecoder();
             audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
@@ -1843,6 +1880,9 @@ void Application::AbortSpeaking(AbortReason reason) {
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
+    // User explicitly entered listening (wake word / button): a fresh
+    // conversation intent overrides any pending server idle request.
+    idle_after_tts_stop_ = false;
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);
 }

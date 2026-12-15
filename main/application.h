@@ -167,6 +167,11 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+    // Server sent listen/stop: go idle when the current/next TTS ends instead
+    // of auto-entering listening. Sticky because the listen stop can arrive
+    // before the "讨论已停止" notice turn that follows it; cleared when the
+    // user explicitly enters listening (wake word / button).
+    bool idle_after_tts_stop_ = false;
     uint32_t audio_send_fail_count_ = 0;
     int clock_ticks_ = 0;
     // Playback counter sampled when Speaking was entered, and when that was.
