@@ -13,6 +13,8 @@ MG996 舵机做声源定位跟随。
 | [docs/SERVO.md](docs/SERVO.md) | 舵机接线与供电、标定流程、MCP 工具、抖动与蜂鸣 |
 | [docs/DISPLAY.md](docs/DISPLAY.md) | OLED 与眼睛的分工、状态动效、单眼调试、换皮肤、表情 |
 | [docs/BUILD_FLASH.md](docs/BUILD_FLASH.md) | 编译、烧录、monitor、常见报错 |
+| [docs/PEER_DISCUSSION.md](docs/PEER_DISCUSSION.md) | 双机讨论操作手册：双板刷机顺序、唤醒发起、停止方法、常见问题 |
+| [docs/WAKE_WORD.md](docs/WAKE_WORD.md) | 双板唤醒词分配、构建刷机规则、欢迎语配置 |
 | [docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md) | **全双工回声故障**的现象、根因与修复（含排查弯路） |
 | [docs/PACKET_LOSS.md](docs/PACKET_LOSS.md) | 下行 UDP 丢包（`wrong sequence`）和上行编码队列溢出（`Encode queue is full`） |
 | [EYE_SYSTEM.md](EYE_SYSTEM.md) | 眼睛皮肤、状态动效、眨眼参数和 7 套参考纹理 |
@@ -95,3 +97,4 @@ SKIP_BUILD=1 ./main/boards/my-s3-diy/flash.sh /dev/ttyACM0
 | 方位角乱跳 / 一直打印 `DOA suppressed` | [docs/AUDIO_DOA.md](docs/AUDIO_DOA.md) 的"左右声道增益配平"和日志 `reason` 表 |
 | 编译报 target 不匹配 | [docs/BUILD_FLASH.md](docs/BUILD_FLASH.md) 的"常见报错" |
 | "拜拜"后 goodbye 没说完就断连 | 服务端 `speakingGoodbye` 屏蔽（[docs/AF_ECHO_FIX.md](docs/AF_ECHO_FIX.md) 6.1.5 末节）|
+| 讨论停不下来 / 停了又自己聊 / 讨论叫不起来 | [docs/PEER_DISCUSSION.md](docs/PEER_DISCUSSION.md) 第 4、5 节 |

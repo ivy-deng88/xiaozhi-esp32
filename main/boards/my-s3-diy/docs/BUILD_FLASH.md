@@ -31,8 +31,7 @@ SKIP_BUILD=1 ./main/boards/my-s3-diy/flash.sh /dev/ttyACM0  # 跳过编译，只
 WAKE_WORD=wn9_xiaomingtongxue_tts2 ./main/boards/my-s3-diy/flash.sh /dev/ttyUSB0  # 用「小明同学」唤醒词构建+刷机
 ```
 
-两块板同处一室时，用不同唤醒词避免双唤醒抢答：小明板刷 `WAKE_WORD=wn9_xiaomingtongxue_tts2`（「小明同学」），小丽板用默认「你好小智」。唤醒哪台就由哪台发起讨论。可用模型见 `python3 scripts/build.py --list-wake-words`，详情见 [WAKE_WORD.md](WAKE_WORD.md)。
-```
+两块板同处一室时，用不同唤醒词避免双唤醒抢答：小明板刷 `WAKE_WORD=wn9_xiaomingtongxue_tts2`（「小明同学」），小丽板用默认「你好小智」。唤醒哪台就由哪台发起讨论。可用模型见 `python3 scripts/build.py --list-wake-words`，详情见 [WAKE_WORD.md](WAKE_WORD.md)；双机讨论的完整操作流程见 [PEER_DISCUSSION.md](PEER_DISCUSSION.md)。
 
 脚本内已固定 ESP-IDF 路径为 `/home/lrbmike/esp/esp-idf/export.sh`，无需手动 source。
 

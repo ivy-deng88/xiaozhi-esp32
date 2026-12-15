@@ -214,6 +214,7 @@ tts start 又发 tts stop（零音频回合），固件的过早停止保护会�
 
 ## 相关文档
 
+- 双机讨论操作手册（刷机顺序、发起、停止、排错）：[PEER_DISCUSSION.md](PEER_DISCUSSION.md)
 - 刷机与监控（含双板双窗口监控）：[BUILD_FLASH.md](BUILD_FLASH.md)
 - 讨论功能服务端设计：服务端仓库 `docs/v_0_0_1/discussion.md`、
   `docs/v_0_0_1/peer-events.md`
