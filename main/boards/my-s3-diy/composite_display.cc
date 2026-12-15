@@ -107,6 +107,12 @@ bool CompositeDisplay::SetEmotion(const char* emotion, int duration_ms, float in
     return eyes_->SetEmotion(emotion, duration_ms, intensity);
 }
 
+void CompositeDisplay::SetFrozen(bool frozen) {
+    if (eyes_) {
+        eyes_->SetFrozen(frozen);
+    }
+}
+
 void CompositeDisplay::SetTheme(Theme* theme) {
     current_theme_ = theme;
     if (oled_) {

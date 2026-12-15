@@ -46,7 +46,12 @@
 // headroom for ~15 KB of PCM.
 #define MAX_ENCODE_TASKS_IN_QUEUE 8
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 2
-#define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)
+// 3000 ms of decoded-ahead audio. The server sends ~1500ms ahead of the
+// playback position; with the old 1200ms cap a catch-up burst after a
+// sender stall overflowed the queue and packets were silently dropped,
+// and even 1800ms let clustered WiFi/TCP delivery delays (measured
+// output gaps up to 2.3s with an empty queue) drain the buffer dry.
+#define MAX_DECODE_PACKETS_IN_QUEUE (3000 / OPUS_FRAME_DURATION_MS)
 #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
 #define AUDIO_TESTING_MAX_DURATION_MS 10000
 // Minimum AFE output level, while the assistant is speaking, for a frame to be
@@ -145,6 +150,31 @@ struct DebugStatistics {
     uint32_t encode_count = 0;
     uint32_t playback_count = 0;
     uint32_t encode_drop_count = 0;
+    // Playback-path diagnostics (discussion stutter investigation): packets
+    // dropped on the way to the decoder are silent today, which makes
+    // "one frame missing every few hundred ms" indistinguishable from a
+    // slow network. Count them, plus queue high-water marks and the
+    // decode/output latencies, so one speaking turn can be classified
+    // from logs alone (starved sender vs dropped packets vs slow output).
+    uint32_t decode_push_count = 0;
+    uint32_t decode_drop_full_count = 0;
+    uint32_t decode_drop_generation_count = 0;
+    uint32_t incoming_drop_not_speaking_count = 0;
+    uint32_t decode_queue_hwm = 0;
+    uint32_t playback_queue_hwm = 0;
+    uint32_t max_decode_us = 0;
+    uint32_t max_output_us = 0;
+    uint32_t max_output_gap_ms = 0;
+    uint32_t output_underrun_count = 0;
+    // Arrival-side pacing: entry-to-entry gap between PushPacket calls
+    // (network delivery cadence as seen by the receive task) and time
+    // spent blocked waiting for queue space. Large arrival gaps with
+    // small waits mean packets arrive late in clusters; large waits mean
+    // device consumption (decode/output) is the bottleneck.
+    uint32_t max_push_gap_ms = 0;
+    uint32_t push_gap_slow_count = 0;
+    uint32_t max_push_wait_ms = 0;
+    uint32_t push_wait_count = 0;
 };
 
 class AudioService {
@@ -240,6 +270,28 @@ public:
      */
     uint32_t GetPlaybackCount() const { return debug_statistics_.playback_count; }
 
+    // Playback diagnostics accessors (see DebugStatistics). Maxima/underrun
+    // are per-turn figures reset by ResetPlaybackDiagMaxima() at Speaking
+    // entry; drop/push counters are cumulative, callers snapshot deltas.
+    void ResetPlaybackDiagMaxima();
+    void NoteIncomingAudioDroppedNotSpeaking() { debug_statistics_.incoming_drop_not_speaking_count++; }
+    uint32_t GetDecodePushCount() const { return debug_statistics_.decode_push_count; }
+    uint32_t GetDecodeDropFullCount() const { return debug_statistics_.decode_drop_full_count; }
+    uint32_t GetDecodeDropGenerationCount() const { return debug_statistics_.decode_drop_generation_count; }
+    uint32_t GetIncomingDropNotSpeakingCount() const { return debug_statistics_.incoming_drop_not_speaking_count; }
+    uint32_t GetDecodeQueueHwm() const { return debug_statistics_.decode_queue_hwm; }
+    uint32_t GetPlaybackQueueHwm() const { return debug_statistics_.playback_queue_hwm; }
+    uint32_t GetMaxDecodeUs() const { return debug_statistics_.max_decode_us; }
+    uint32_t GetMaxOutputUs() const { return debug_statistics_.max_output_us; }
+    uint32_t GetMaxOutputGapMs() const { return debug_statistics_.max_output_gap_ms; }
+    uint32_t GetOutputUnderrunCount() const { return debug_statistics_.output_underrun_count; }
+    uint32_t GetMaxPushGapMs() const { return debug_statistics_.max_push_gap_ms; }
+    uint32_t GetPushGapSlowCount() const { return debug_statistics_.push_gap_slow_count; }
+    uint32_t GetMaxPushWaitMs() const { return debug_statistics_.max_push_wait_ms; }
+    uint32_t GetPushWaitCount() const { return debug_statistics_.push_wait_count; }
+    size_t GetDecodeQueueSize();
+    size_t GetPlaybackQueueSize();
+
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
@@ -268,6 +320,8 @@ private:
     int decoder_duration_ms_ = OPUS_FRAME_DURATION_MS;
     int decoder_frame_size_ = 0;
     DebugStatistics debug_statistics_;
+    int64_t last_output_end_us_ = 0;
+    int64_t last_push_entry_us_ = 0;
     std::atomic<uint32_t> sent_packet_count_{0};
     int64_t last_encode_drop_log_time_ = 0;
     srmodel_list_t* models_list_ = nullptr;

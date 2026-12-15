@@ -418,7 +418,25 @@ void AudioService::AudioOutputTask() {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
 
+        const int64_t output_start_us = esp_timer_get_time();
+        if (last_output_end_us_ > 0) {
+            const int64_t gap_us = output_start_us - last_output_end_us_;
+            if (gap_us > 180000 && gap_us < 3000000) {
+                debug_statistics_.output_underrun_count++;
+                if ((uint32_t)(gap_us / 1000) > debug_statistics_.max_output_gap_ms) {
+                    debug_statistics_.max_output_gap_ms = (uint32_t)(gap_us / 1000);
+                }
+            }
+        }
         codec_->OutputData(task.pcm);
+        const int64_t output_end_us = esp_timer_get_time();
+        last_output_end_us_ = output_end_us;
+        {
+            const uint32_t output_us = (uint32_t)(output_end_us - output_start_us);
+            if (output_us > debug_statistics_.max_output_us) {
+                debug_statistics_.max_output_us = output_us;
+            }
+        }
 
         /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
@@ -493,8 +511,16 @@ void AudioService::OpusCodecTask() {
                 };
                 esp_audio_dec_info_t dec_info = {};
                 std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
+                const int64_t decode_start_us = esp_timer_get_time();
                 auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
+                const int64_t decode_end_us = esp_timer_get_time();
                 decoder_lock.unlock();
+                {
+                    const uint32_t decode_us = (uint32_t)(decode_end_us - decode_start_us);
+                    if (decode_us > debug_statistics_.max_decode_us) {
+                        debug_statistics_.max_decode_us = decode_us;
+                    }
+                }
                 if (ret == ESP_AUDIO_ERR_OK) {
                     task.pcm.resize(out_frame.decoded_size / sizeof(int16_t));
                     if (decoder_sample_rate_ != codec_->output_sample_rate() &&
@@ -521,6 +547,9 @@ void AudioService::OpusCodecTask() {
             lock.lock();
             if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
                 audio_playback_queue_.push_back(std::move(task));
+                if (audio_playback_queue_.size() > debug_statistics_.playback_queue_hwm) {
+                    debug_statistics_.playback_queue_hwm = (uint32_t)audio_playback_queue_.size();
+                }
             }
             decode_in_flight_ = false;
             debug_statistics_.decode_count++;
@@ -681,25 +710,77 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
 }
 
 bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
+    {
+        const int64_t entry_us = esp_timer_get_time();
+        if (last_push_entry_us_ > 0) {
+            const uint32_t gap_ms = (uint32_t)((entry_us - last_push_entry_us_) / 1000);
+            if (gap_ms > debug_statistics_.max_push_gap_ms) {
+                debug_statistics_.max_push_gap_ms = gap_ms;
+            }
+            if (gap_ms > 500) {
+                debug_statistics_.push_gap_slow_count++;
+            }
+        }
+        last_push_entry_us_ = entry_us;
+    }
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     const uint32_t generation = playback_generation_;
     if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
         if (wait) {
+            const int64_t wait_start_us = esp_timer_get_time();
             audio_queue_cv_.wait(lock, [this, generation]() {
                 return service_stopped_.load() || generation != playback_generation_ ||
                        audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
             });
+            const uint32_t waited_ms = (uint32_t)((esp_timer_get_time() - wait_start_us) / 1000);
+            if (waited_ms > 50) {
+                debug_statistics_.push_wait_count++;
+                if (waited_ms > debug_statistics_.max_push_wait_ms) {
+                    debug_statistics_.max_push_wait_ms = waited_ms;
+                }
+            }
         } else {
+            debug_statistics_.decode_drop_full_count++;
             return false;
         }
     }
     if (service_stopped_.load() || generation != playback_generation_) {
+        debug_statistics_.decode_drop_generation_count++;
         return false;
     }
     playback_drained_notified_ = false;
     audio_decode_queue_.push_back(std::move(packet));
+    debug_statistics_.decode_push_count++;
+    if (audio_decode_queue_.size() > debug_statistics_.decode_queue_hwm) {
+        debug_statistics_.decode_queue_hwm = (uint32_t)audio_decode_queue_.size();
+    }
     audio_queue_cv_.notify_all();
     return true;
+}
+
+void AudioService::ResetPlaybackDiagMaxima() {
+    debug_statistics_.max_decode_us = 0;
+    debug_statistics_.max_output_us = 0;
+    debug_statistics_.max_output_gap_ms = 0;
+    debug_statistics_.output_underrun_count = 0;
+    debug_statistics_.decode_queue_hwm = 0;
+    debug_statistics_.playback_queue_hwm = 0;
+    debug_statistics_.max_push_gap_ms = 0;
+    debug_statistics_.push_gap_slow_count = 0;
+    debug_statistics_.max_push_wait_ms = 0;
+    debug_statistics_.push_wait_count = 0;
+    last_output_end_us_ = 0;
+    last_push_entry_us_ = 0;
+}
+
+size_t AudioService::GetDecodeQueueSize() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return audio_decode_queue_.size();
+}
+
+size_t AudioService::GetPlaybackQueueSize() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return audio_playback_queue_.size();
 }
 
 size_t AudioService::GetSendQueueSize() {

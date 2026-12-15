@@ -58,6 +58,11 @@ public:
         (void)intensity;
         return SetEmotion(emotion);
     }
+    // Freeze animated displays (eye panels) in a static pose while audio
+    // plays locally or on a peer device, so rendering does not compete with
+    // the audio chain for CPU. Expression changes still snap through.
+    // Default no-op for displays without animated content.
+    virtual void SetFrozen(bool frozen) { (void)frozen; }
     virtual void SetChatMessage(const char* role, const char* content);
     // Remove a matching message without clearing newer content, when supported.
     virtual void RemoveChatMessage(const char* role, const char* content) {}

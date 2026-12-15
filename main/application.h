@@ -177,6 +177,12 @@ private:
     // silence from the speaker for the rest of the session.
     uint32_t speaking_playback_mark_ = 0;
     uint32_t speaking_since_ms_ = 0;
+    // Playback-drop counters sampled at Speaking entry, for the per-turn
+    // "TTS turn summary" log (see AudioService DebugStatistics).
+    uint32_t speaking_push_mark_ = 0;
+    uint32_t speaking_drop_full_mark_ = 0;
+    uint32_t speaking_drop_gen_mark_ = 0;
+    uint32_t speaking_drop_ns_mark_ = 0;
     bool tts_stream_active_ = false;      // tts start received; no-audio fallback uses a longer limit
     bool tts_echo_tail_pending_ = false;  // TTS stop happened; wait for playback drain before guarding
     TaskHandle_t activation_task_handle_ = nullptr;

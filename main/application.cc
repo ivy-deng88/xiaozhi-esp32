@@ -378,6 +378,33 @@ void Application::Run() {
                          (unsigned)audio_send_fail_count_);
             }
 
+            if (clock_ticks_ % 2 == 0 && GetDeviceState() == kDeviceStateSpeaking && !peer_speaking_) {
+                // Debug-level on purpose: this is per-2s during playback and
+                // only needed when diagnosing stutter; the per-turn
+                // "TTS turn summary" below stays at INFO.
+                ESP_LOGD(TAG,
+                         "Playback diag: push=%u drop_full=%u drop_gen=%u drop_ns=%u dec_q=%u pb_q=%u "
+                         "dec_hwm=%u pb_hwm=%u played=%u max_dec_us=%u max_out_us=%u max_gap_ms=%u underrun=%u "
+                         "push_gap_max=%u push_slow=%u push_wait_max=%u push_wait=%u",
+                         (unsigned)(audio_service_.GetDecodePushCount() - speaking_push_mark_),
+                         (unsigned)(audio_service_.GetDecodeDropFullCount() - speaking_drop_full_mark_),
+                         (unsigned)(audio_service_.GetDecodeDropGenerationCount() - speaking_drop_gen_mark_),
+                         (unsigned)(audio_service_.GetIncomingDropNotSpeakingCount() - speaking_drop_ns_mark_),
+                         (unsigned)audio_service_.GetDecodeQueueSize(),
+                         (unsigned)audio_service_.GetPlaybackQueueSize(),
+                         (unsigned)audio_service_.GetDecodeQueueHwm(),
+                         (unsigned)audio_service_.GetPlaybackQueueHwm(),
+                         (unsigned)(audio_service_.GetPlaybackCount() - speaking_playback_mark_),
+                         (unsigned)audio_service_.GetMaxDecodeUs(),
+                         (unsigned)audio_service_.GetMaxOutputUs(),
+                         (unsigned)audio_service_.GetMaxOutputGapMs(),
+                         (unsigned)audio_service_.GetOutputUnderrunCount(),
+                         (unsigned)audio_service_.GetMaxPushGapMs(),
+                         (unsigned)audio_service_.GetPushGapSlowCount(),
+                         (unsigned)audio_service_.GetMaxPushWaitMs(),
+                         (unsigned)audio_service_.GetPushWaitCount());
+            }
+
             // Realtime fallback: a Speaking turn that never receives one audio
             // frame is either a text-only reply or a lost stream. Without this
             // the state machine sits in Speaking, the uplink gate stays on and
@@ -387,7 +414,7 @@ void Application::Run() {
             // first audio frame when the server is still waiting for the LLM.
             // Use a longer hard limit while "tts start" has been received, and
             // keep the short limit for text-only/lost turns with no TTS stream.
-            if (GetDeviceState() == kDeviceStateSpeaking &&
+            if (GetDeviceState() == kDeviceStateSpeaking && !peer_speaking_ &&
                 audio_service_.GetPlaybackCount() == speaking_playback_mark_) {
                 const uint32_t elapsed_ms =
                     (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - speaking_since_ms_;
@@ -692,7 +719,18 @@ void Application::InitializeProtocol() {
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         if (GetDeviceState() == kDeviceStateSpeaking) {
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+            // Wait for decode-queue space instead of dropping the packet.
+            // The server paces ~2100ms ahead and occasionally stalls then
+            // bursts to catch up; dropping on a full queue turned those
+            // bursts into missing 60ms holes (measured drop_full=5..31 per
+            // discussion turn while the server reported starved=0).
+            // Blocking the receive task applies TCP backpressure to the
+            // sender, so bursts queue on the wire instead of being lost.
+            // A decoder reset (generation change) still wakes the wait and
+            // drops only across a reset boundary.
+            audio_service_.PushPacketToDecodeQueue(std::move(packet), true);
+        } else {
+            audio_service_.NoteIncomingAudioDroppedNotSpeaking();
         }
     });
 
@@ -797,6 +835,41 @@ void Application::InitializeProtocol() {
                                      "ignoring premature tts stop (no audio played, %u ms in)",
                                      (unsigned)(now_ms - speaking_since_ms_));
                             return;
+                        }
+                        if (peer_speaking_) {
+                            // A peer turn is in progress on this device (the
+                            // server sends our own trailing tts stop a few
+                            // hundred ms after the peer start). Local audio
+                            // never plays for a peer turn, so accepting the
+                            // stop would drop us into Listening and open the
+                            // mic/uplink on the peer's voice for the whole
+                            // turn. Stay in the peer Speaking state instead.
+                            tts_stream_active_ = false;
+                            return;
+                        }
+                        {
+                            const uint32_t now_ms =
+                                (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+                            ESP_LOGI(TAG,
+                                     "TTS turn summary: dur_ms=%u played=%u push=%u drop_full=%u drop_gen=%u "
+                                     "drop_ns=%u dec_hwm=%u pb_hwm=%u max_dec_us=%u max_out_us=%u max_gap_ms=%u underrun=%u "
+                                     "push_gap_max=%u push_slow=%u push_wait_max=%u push_wait=%u",
+                                     (unsigned)(now_ms - speaking_since_ms_),
+                                     (unsigned)(audio_service_.GetPlaybackCount() - speaking_playback_mark_),
+                                     (unsigned)(audio_service_.GetDecodePushCount() - speaking_push_mark_),
+                                     (unsigned)(audio_service_.GetDecodeDropFullCount() - speaking_drop_full_mark_),
+                                     (unsigned)(audio_service_.GetDecodeDropGenerationCount() - speaking_drop_gen_mark_),
+                                     (unsigned)(audio_service_.GetIncomingDropNotSpeakingCount() - speaking_drop_ns_mark_),
+                                     (unsigned)audio_service_.GetDecodeQueueHwm(),
+                                     (unsigned)audio_service_.GetPlaybackQueueHwm(),
+                                     (unsigned)audio_service_.GetMaxDecodeUs(),
+                                     (unsigned)audio_service_.GetMaxOutputUs(),
+                                     (unsigned)audio_service_.GetMaxOutputGapMs(),
+                                     (unsigned)audio_service_.GetOutputUnderrunCount(),
+                                     (unsigned)audio_service_.GetMaxPushGapMs(),
+                                     (unsigned)audio_service_.GetPushGapSlowCount(),
+                                     (unsigned)audio_service_.GetMaxPushWaitMs(),
+                                     (unsigned)audio_service_.GetPushWaitCount());
                         }
                         tts_stream_active_ = false;
                         if (listening_mode_ == kListeningModeManualStop) {
@@ -916,6 +989,16 @@ void Application::InitializeProtocol() {
                 ESP_LOGW(TAG, "Invalid custom message format: missing payload");
             }
 #endif
+        } else if (strcmp(type->valuestring, "listen") == 0) {
+            auto state = cJSON_GetObjectItem(root, "state");
+            if (cJSON_IsString(state) && strcmp(state->valuestring, "stop") == 0) {
+                // Server asks us to leave listening (e.g. a discussion ended):
+                // stop the uplink and return to idle instead of staying in
+                // listening and treating room echo as user input. The
+                // preceding tts stop (same connection, sent first) has
+                // already moved us to Listening, so this lands in that state.
+                Schedule([this]() { HandleStopListeningEvent(); });
+            }
         } else {
             ESP_LOGW(TAG, "Unknown message type: %s", type->valuestring);
         }
@@ -1040,17 +1123,42 @@ void Application::BeginPeerSpeech(const std::string& room_id, uint64_t turn_id,
     auto display = Board::GetInstance().GetDisplay();
     display->SetStatus(peer_speaker_name_.c_str());
     display->SetEmotion("neutral");
+    // Hold the eyes still while the peer speaks: realtime rasterization at
+    // full frame rate saturates CPU1 (shared with AFE/opus) and reads as
+    // trembling, and it leaves no headroom for our own next turn. Frozen
+    // eyes still snap to mirrored expressions (sentence_start emotion).
+    display->SetFrozen(true);
     std::string notice = "[" + peer_speaker_name_ + "]";
     display->SetChatMessage("system", notice.c_str());
 
     while (audio_service_.PopPacketFromSendQueue()) {
     }
-    audio_service_.ResetDecoder();
+    // No ResetDecoder here: a peer turn plays no local audio, and our own
+    // previous turn's tail may still be queued in the decoder when the peer
+    // start arrives (the server settles a turn by its send timeline +
+    // 150ms grace, while up to ~300ms of audio can still be buffered here).
+    // Resetting would audibly clip the end of our last sentence; letting the
+    // queue drain naturally just overlaps the tail into the peer turn's
+    // first fractions of a second, which is inaudible against the peer
+    // speaking on their own device.
 
     if (state != kDeviceStateSpeaking) {
         SetDeviceState(kDeviceStateSpeaking);
-    } else {
-        ApplyPeerSpeakingPolicy();
+    }
+    // Apply regardless of the entry state: arriving from Listening (e.g. a
+    // trailing tts stop won the race) would otherwise leave voice processing
+    // and the uplink gate on, streaming the peer's voice to the server.
+    ApplyPeerSpeakingPolicy();
+
+    // Stop the server-side ASR for this session while the peer speaks: we
+    // send no uplink audio during a peer turn, and an idle cloud ASR task
+    // times out after ~23s (FunASR), after which the server's restart error
+    // path closes the whole websocket session. A listen stop tears the ASR
+    // task down cleanly instead. Wake-word detection stays on locally, and
+    // HandleWakeWordDetectedEvent during a peer turn re-enters listening
+    // (which sends listen start again) to take the turn back for the user.
+    if (protocol_) {
+        protocol_->SendStopListening();
     }
 
     ESP_LOGI(TAG, "Peer speech started: room=%s turn=%llu speaker=%s", room_id.c_str(),
@@ -1094,6 +1202,7 @@ void Application::EndPeerSpeech(bool aborted) {
 
     auto display = Board::GetInstance().GetDisplay();
     display->SetChatMessage("system", "");
+    display->SetFrozen(false);
 
     if (GetDeviceState() == kDeviceStateSpeaking) {
         SetDeviceState(kDeviceStateIdle);
@@ -1492,6 +1601,11 @@ void Application::HandleStateChangedEvent() {
             // and the no-audio fallback below both compare against it.
             speaking_playback_mark_ = audio_service_.GetPlaybackCount();
             speaking_since_ms_ = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            speaking_push_mark_ = audio_service_.GetDecodePushCount();
+            speaking_drop_full_mark_ = audio_service_.GetDecodeDropFullCount();
+            speaking_drop_gen_mark_ = audio_service_.GetDecodeDropGenerationCount();
+            speaking_drop_ns_mark_ = audio_service_.GetIncomingDropNotSpeakingCount();
+            audio_service_.ResetPlaybackDiagMaxima();
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);

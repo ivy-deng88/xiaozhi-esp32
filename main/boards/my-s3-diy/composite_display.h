@@ -30,6 +30,7 @@ public:
     void ClearChatMessages() override;
     bool SetEmotion(const char* emotion) override;
     bool SetEmotion(const char* emotion, int duration_ms, float intensity) override;
+    void SetFrozen(bool frozen) override;
     void SetTheme(Theme* theme) override;
     void UpdateStatusBar(bool update_all = false) override;
     void SetPowerSaveMode(bool on) override;
