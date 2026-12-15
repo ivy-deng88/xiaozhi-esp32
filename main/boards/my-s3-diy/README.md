@@ -58,11 +58,11 @@ MG996 舵机做声源定位跟随。
 ## 编译与烧录
 
 ```bash
-# 编译 + 烧录 + monitor（默认 /dev/ttyUSB0）
+# 编译 + 烧录 + monitor（未指定时自动检测串口；新板为 /dev/ttyACM0）
 ./main/boards/my-s3-diy/flash.sh
 
 # 跳过编译，只刷现有 build/
-SKIP_BUILD=1 ./main/boards/my-s3-diy/flash.sh
+SKIP_BUILD=1 ./main/boards/my-s3-diy/flash.sh /dev/ttyACM0
 ```
 
 需要 ESP-IDF `release/v6.1`。脚本已固定 ESP-IDF 路径和 `python3` 调用方式，

@@ -82,6 +82,10 @@ private:
         esp_lcd_panel_io_i2c_config_t io_config = {};
         io_config.dev_addr = 0x3C;
         io_config.scl_speed_hz = 400 * 1000;
+        // 0 (the default) means "wait forever" for this driver: a stuck bus
+        // would hang LVGL flush/board init with no error log at all. A finite
+        // timeout turns a wiring/bus fault into a visible I2C error instead.
+        io_config.transaction_timeout_ms = 1000;
         io_config.control_phase_bytes = 1;
         io_config.dc_bit_offset = 6;
         io_config.lcd_cmd_bits = 8;
@@ -124,6 +128,7 @@ private:
         // A whole frame is pushed in one call, so allow the full transfer size.
         buscfg.max_transfer_sz = EYE_LCD_WIDTH * EYE_LCD_HEIGHT * sizeof(uint16_t);
         ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
+        ESP_LOGI(TAG, "Eye SPI bus initialized");
     }
 
     esp_lcd_panel_handle_t CreateEyePanel(gpio_num_t cs, esp_lcd_panel_io_handle_t& panel_io) {
@@ -454,6 +459,7 @@ public:
           volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
         InitializeOledI2c();
         auto oled = CreateOledDisplay();
+        ESP_LOGI(TAG, "OLED display created (%s)", oled ? "ok" : "null");
 
         InitializeEyeSpiBus();
         auto eyes = CreateEyeDisplay();

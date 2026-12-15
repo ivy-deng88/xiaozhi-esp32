@@ -4,7 +4,40 @@ set -euo pipefail
 BOARD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$BOARD_DIR/../../.." && pwd)"
 
-PORT="${1:-/dev/ttyUSB0}"
+PORT="${1:-}"
+
+# The default port depends on the USB-serial chip: the FTDI on the old board
+# enumerates as /dev/ttyUSB0, while the QinHeng (1a86:55d3) chip on the new
+# board enumerates as /dev/ttyACM0. Prefer the historical default when present,
+# otherwise fall back to the single plugged-in ttyACM*/ttyUSB* device, and fail
+# early (before building) with a clear hint instead of a cryptic esptool error.
+if [[ -z "$PORT" ]]; then
+    if [[ -e /dev/ttyUSB0 ]]; then
+        PORT="/dev/ttyUSB0"
+    else
+        shopt -s nullglob
+        tty_acm=(/dev/ttyACM*)
+        tty_usb=(/dev/ttyUSB*)
+        shopt -u nullglob
+        if [[ ${#tty_acm[@]} -eq 1 ]]; then
+            PORT="${tty_acm[0]}"
+        elif [[ ${#tty_usb[@]} -eq 1 ]]; then
+            PORT="${tty_usb[0]}"
+        else
+            echo "ERROR: could not auto-detect a serial port. Candidates:" >&2
+            ls -l /dev/ttyUSB* /dev/ttyACM* /dev/serial/by-id/* >&2 2>/dev/null || true
+            echo "Pass the port explicitly, e.g.: $0 /dev/ttyACM0" >&2
+            exit 1
+        fi
+    fi
+fi
+
+if [[ ! -e "$PORT" ]]; then
+    echo "ERROR: serial port not found: $PORT" >&2
+    ls -l /dev/ttyUSB* /dev/ttyACM* /dev/serial/by-id/* >&2 2>/dev/null || true
+    echo "Hint: check the cable/board is plugged in, or pass another port: $0 /dev/ttyACM0" >&2
+    exit 1
+fi
 IDF_EXPORT="/home/lrbmike/esp/esp-idf/export.sh"
 
 cd "$REPO_ROOT"
@@ -38,9 +71,22 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
         rm -f "$APP_DESC_OBJ"
     fi
 
-    python3 scripts/build.py my-s3-diy --name my-s3-diy --language zh-CN
+    # WAKE_WORD=<esp-sr model> selects the wake-word model for this build
+    # (e.g. wn9_xiaomingtongxue_tts2 = 「小明同学」); unset keeps the default
+    # (wn9_nihaoxiaozhi_tts = 「你好小智」). Use different wake words per
+    # physical board when two boards share a room, so only the intended
+    # device wakes up. List models with: python3 scripts/build.py --list-wake-words
+    WAKE_WORD_ARGS=()
+    if [[ -n "${WAKE_WORD:-}" ]]; then
+        WAKE_WORD_ARGS=(--wake-word "$WAKE_WORD")
+        echo "==> Wake word model: $WAKE_WORD"
+    fi
+    python3 scripts/build.py my-s3-diy --name my-s3-diy --language zh-CN "${WAKE_WORD_ARGS[@]}"
 else
     echo "==> SKIP_BUILD=1, using existing build/..."
+    if [[ -n "${WAKE_WORD:-}" ]]; then
+        echo "WARNING: WAKE_WORD=$WAKE_WORD is ignored with SKIP_BUILD=1; the wake word is baked in at build time. Drop SKIP_BUILD to rebuild with it." >&2
+    fi
 fi
 
 echo "==> Flashing and monitoring on $PORT..."
