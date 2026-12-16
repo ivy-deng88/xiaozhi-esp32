@@ -90,6 +90,17 @@
 // now reads L/R ~= 1.1-1.3 at unity, so the reference is back on.
 #define DUAL_MIC_PLAYBACK_REFERENCE 1
 
+// Wake-word bearing: while the device idles in wake-word detection the DOA
+// keeps correlating (the wake phrase passes the same conf/prom/rms gates as
+// speech), but the result is only kept as a *candidate* -- the horn does not
+// move on ambient sound. When WakeNet fires ("你好小智"), the freshest
+// candidate becomes the locked bearing, so the servo turns to the caller as
+// the greeting is prepared instead of waiting for the first post-wake
+// utterance (the phrase-corroborated lock needs a confirming phrase). Set to 0 to
+// restore the old behaviour (DOA only runs while AFE VAD reports speech;
+// the horn stays parked during the wake phrase).
+#define DUAL_MIC_WAKE_CANDIDATE_ENABLED 1
+
 // Bearing frame used by the logs, the DOA target lock and the pan servo.
 //
 // The two mics sit left/right, so the 0 deg axis is the line through the

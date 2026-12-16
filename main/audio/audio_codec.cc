@@ -69,3 +69,7 @@ void AudioCodec::EnableOutput(bool enable) {
 void AudioCodec::SetVoiceActivity(bool active) {
     (void)active;
 }
+
+void AudioCodec::OnWakeWordDetected(const std::string& wake_word) {
+    (void)wake_word;
+}

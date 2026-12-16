@@ -13,6 +13,12 @@
 #include <cstring>
 #include <vector>
 
+// config.h normally defines this; the fallback keeps this file usable
+// stand-alone, like the DUAL_MIC_LOG_* fallbacks in the header.
+#ifndef DUAL_MIC_WAKE_CANDIDATE_ENABLED
+#define DUAL_MIC_WAKE_CANDIDATE_ENABLED 0
+#endif
+
 #define TAG "DualMicAudio"
 
 namespace {
@@ -67,29 +73,50 @@ constexpr int kPlaybackSuppressMs = 400;
 constexpr float kMinPeakProminence = 0.15f;
 constexpr int kPeakRivalDistance = 4;
 
-// Servo-facing target lock. Evidence arrives in independent ~120 ms blocks (see
-// the history block in Compute()); the decision is taken on the median of the
-// last kLockMedianBlocks blocks.
+// Servo-facing target lock. Evidence arrives in ~120 ms blocks (see the
+// history block in Compute()); blocks are collected per phrase and the
+// decision is taken on the median of the last three PHRASE medians (see
+// RecordLockBlock()/FinalizeLockPhrase()).
 // 0.62: stricter than kMinConfidence, because a sample that only just qualifies
 // still drags the target median. The 0.40..0.50 band is exactly where the bad
 // readings cluster.
 constexpr float kLockConfidence = 0.62f;
 constexpr float kLockMaxRatio = 2.0f;
-// 8 deg. The deadband only has to cover the scatter of the *filtered* evidence,
-// which the 2026-12-09 logs put at +-3 deg once the three-block median is
-// applied (raw per-window spread inside one block was 2.9 deg).
-//
-// History: 13 deg was tried when the lock took ONE median per phrase. That
-// median was the onset block, which under-reads by 3-6 deg, so a real 15 deg
-// turn showed up as 9.5 deg and sat just inside the deadband - the head only
-// turned on the second phrase. The fix was the block cadence, not a wider
-// deadband; a wider one would only make the horn coarser (8 deg x the 1.6
-// servo gain = 13 deg of horn per hop).
-constexpr float kLockDeadbandDeg = 8.0f;
-// When only two blocks are available they must agree within this much to be
-// used at all (their mean becomes the evidence). This is what stops a single
-// block from moving the horn while the rest of the window has not arrived yet.
-constexpr float kLockAgreeDeg = 8.0f;
+// 12 deg. The deadband has to cover the scatter of whole-phrase medians at a
+// FIXED seat, which the 2026-12-16 conversation log puts at +-15 deg and
+// worse (phrase medians -15 / +15 in consecutive utterances -- delay 0 vs
+// +2 samples with the same talker in the same chair). The old 8 deg assumed
+// block medians were independent evidence; inside one phrase they are not
+// (same phoneme mix, same mouth orientation), so a biased phrase won the old
+// five-block median and turned the horn once per utterance. 12 deg x the 1.6
+// servo gain is still a coarse hop, which is why corroboration across
+// phrases (below) does most of the work and the deadband only has to absorb
+// the residual ring-median scatter.
+constexpr float kLockDeadbandDeg = 12.0f;
+// Two phrase medians are only averaged when they agree within this much;
+// otherwise the newer phrase is treated as the outlier it usually is (or as
+// the start of a real move that the third phrase will confirm).
+constexpr float kPhraseAgreeDeg = 15.0f;
+// A phrase closes after this long with no admitted block. Sentence pauses
+// inside one utterance are usually shorter; turn gaps (TTS in between) are
+// far longer. On a measurement reset (fresh VAD phrase / playback start) a
+// shorter staleness already closes the phrase, so turn-final evidence is
+// not thrown away when TTS starts quickly; fresher fragments are discarded
+// instead of finalizing a VAD flap mid-phrase.
+constexpr int kPhraseGapMs = 800;
+constexpr int kPhraseResetMinGapMs = 400;
+// Servo-move suppression, same shape as kPlaybackSuppressMs: the horn
+// sweeps for a few hundred ms and its motor sits centimetres from the mics.
+constexpr int kServoSuppressMs = 600;
+
+// Wake-phrase candidate freshness. WakeNet fires roughly 100-300 ms after
+// the last syllable of the wake phrase (AFE fetch latency), and the last
+// accepted DOA window is computed during that syllable, so a candidate
+// up to ~1 s old still describes the caller. 1.5 s leaves headroom for a
+// slow phrase tail and AFE queueing, while anything older predates the
+// wake phrase itself and would turn the horn to wherever the last idle
+// noise came from.
+constexpr int64_t kWakeCandidateMaxAgeUs = 1500 * 1000;
 
 // Maps the raw array angle (0 = broadside, positive = right-hand mic side)
 // into the published bearing frame described in config.h.
@@ -152,13 +179,11 @@ void DualMicDoaProcessor::SetVoiceActive(bool active) {
         median_angle_ = 0.0f;
         // A new phrase is new evidence: let it be evaluated once.
         utterance_evaluated_ = false;
-        // The previous target AND the block ring are deliberately kept. A pause
-        // longer than a second used to clear lock_initialized_, which made every
-        // new sentence jump the horn to that one phrase's median; and clearing
-        // the ring here would let one phrase's onset blocks decide the horn
-        // alone, which is exactly the per-phrase 12-36 deg jump the 2026-12-09
-        // log shows. Keeping the ring means a real move needs three new blocks
-        // (~600 ms) to win a five-way median.
+        // The previous target AND the phrase-median ring are deliberately
+        // kept. Clearing them here would let one phrase's median decide the
+        // horn alone, which is exactly the per-phrase 12-36 deg jump the
+        // 2026-12-09 log shows; keeping the ring means a real move needs a
+        // corroborating phrase before the horn turns.
     }
     if (!active) {
         valid_count_ = 0;
@@ -177,11 +202,25 @@ void DualMicDoaProcessor::InvalidateForPlayback() {
     angle_history_index_ = 0;
     median_angle_ = 0.0f;
     utterance_evaluated_ = false;
-    // The block ring is deliberately NOT cleared here. It holds the talker's
-    // position from before the reply, which is exactly the prior the first
-    // phrase after the reply should be judged against; clearing it let that one
-    // phrase's onset blocks decide the horn alone, and the 2026-12-09 log shows
-    // phrase medians 12-36 deg apart at a fixed seat.
+    // Any pre-playback candidate is playback-era evidence now; drop it so a
+    // wake detection during playback cannot promote a bearing measured
+    // before the assistant started speaking.
+    wake_candidate_valid_.store(false);
+    // The phrase-median ring is deliberately NOT cleared here. It holds the
+    // talker's position from before the reply, which is exactly the prior
+    // the first phrase after the reply should be judged against; clearing
+    // it let that one phrase's median decide the horn alone, and the
+    // 2026-12-09 log shows phrase medians 12-36 deg apart at a fixed seat.
+}
+
+void DualMicDoaProcessor::DiscardQueuedMeasurements() {
+    // Same measurement reset as a playback invalidation, but only the atomic
+    // parts: the pan task arms this right after a servo move, and writing
+    // the DOA task's rings from that task would race it. The reset consumer
+    // in Task() does the rest (including closing a stale running phrase so
+    // its evidence is kept, then dropping fresher fragments).
+    reset_window_.store(true);
+    wake_candidate_valid_.store(false);
 }
 
 void DualMicDoaProcessor::Feed(const int32_t* interleaved, int slots) {
@@ -216,9 +255,47 @@ void DualMicDoaProcessor::Task() {
         }
 
         if (reset_window_.exchange(false)) {
+            // Close the running lock phrase first if it has gone stale (a
+            // turn just ended or playback is starting): its evidence is
+            // complete by now. A fresher fragment is a VAD flap mid-phrase;
+            // discarding it keeps one phrase from voting twice.
+            if (phrase_block_count_ > 0) {
+                if (xTaskGetTickCount() - last_phrase_block_tick_ >=
+                    pdMS_TO_TICKS(kPhraseResetMinGapMs)) {
+                    FinalizeLockPhrase();
+                } else {
+                    phrase_block_count_ = 0;
+                    phrase_block_index_ = 0;
+                }
+            }
             window_count_ = 0;
             process_counter_ = 0;
             valid_count_ = 0;
+            // A fresh utterance / playback invalidation also drops the wake
+            // candidate and its block ring: both were measured before this
+            // reset and must not be promoted by a later wake detection.
+            wake_block_count_ = 0;
+            wake_block_index_ = 0;
+            wake_candidate_valid_.store(false);
+        }
+        if (wake_promote_pending_.exchange(false)) {
+            // locked_angle_ already holds the promoted candidate (published
+            // synchronously from the AFE task). Seed the phrase ring with it
+            // as phrase #0 and start a fresh running phrase, so post-wake
+            // speech is corroborated against the wake seat: the first real
+            // phrase can only confirm or (with a second agreeing phrase)
+            // correct it, never move the horn on its own.
+            memset(phrase_median_, 0, sizeof(phrase_median_));
+            phrase_median_[0] = wake_candidate_angle_.load();
+            phrase_median_count_ = 1;
+            phrase_median_index_ = 1;
+            phrase_block_count_ = 0;
+            phrase_block_index_ = 0;
+            lock_initialized_.store(true);
+        }
+        if (phrase_block_count_ > 0 && xTaskGetTickCount() - last_phrase_block_tick_ >=
+                                        pdMS_TO_TICKS(kPhraseGapMs)) {
+            FinalizeLockPhrase();
         }
         if (!voice_active_.load()) {
 #if DUAL_MIC_LOG_IDLE_LEVEL
@@ -250,8 +327,16 @@ void DualMicDoaProcessor::Task() {
                          sqrtf(ac_l / n), sqrtf(ac_r / n), mean_l, mean_r);
             }
 #endif
-            // Keep draining the queue, but never compute/log DOA outside speech.
+#if !DUAL_MIC_WAKE_CANDIDATE_ENABLED
+            // Keep draining the queue, but never compute DOA outside speech.
             continue;
+#else
+            // Wake-candidate mode: fall through and accumulate/correlate
+            // during the wake phrase too. Compute() leaves locked_angle_
+            // alone while VAD is inactive (see UpdateTargetLock) and only
+            // maintains the candidate that PromoteWakeCandidate() publishes
+            // if WakeNet fires while it is fresh.
+#endif
         }
 
         if (window_count_ + frame.frames > kWindowFrames) {
@@ -363,8 +448,10 @@ void DualMicDoaProcessor::Compute() {
     const bool level_ok = rms_l > kMinRms && rms_r > kMinRms;
     const bool ratio_ok = rms_ratio < kMaxRmsRatio;
     const bool peak_ok = !ambiguous;
-    const bool sample_valid =
-        voice_active_.load() && range_ok && conf_ok && level_ok && ratio_ok && peak_ok;
+    // No voice_active term: with the wake candidate enabled Compute() also
+    // runs in idle, where conf/prom/rms/ratio/range are the speech gate;
+    // with it disabled Task() never calls Compute() outside VAD speech.
+    const bool sample_valid = range_ok && conf_ok && level_ok && ratio_ok && peak_ok;
 
     if (sample_valid) {
         ++valid_count_;
@@ -455,6 +542,16 @@ void DualMicDoaProcessor::Compute() {
                  confidence - rival, rms_ratio,
                  mic_distance_mm_);
     } else {
+#if DUAL_MIC_WAKE_CANDIDATE_ENABLED
+        if (!voice_active_.load()) {
+            // Idle silence now reaches Compute() (wake-candidate mode):
+            // rejected windows are the normal state, not a fault, and
+            // logging them would spam two lines a second forever. Accepted
+            // windows above still log, so a candidate forming during a
+            // wake phrase stays visible in the monitor.
+            return;
+        }
+#endif
         const char* reason = !voice_active_.load() ? "idle"
                              : !range_ok        ? "range"
                              : !conf_ok         ? "conf"
@@ -482,46 +579,93 @@ void DualMicDoaProcessor::UpdateTargetLock(float median_angle) {
     }
     utterance_evaluated_ = true;
 
-    if (!lock_initialized_) {
-        locked_angle_.store(median_angle);
-        lock_initialized_ = true;
-        block_count_ = 0;
+#if DUAL_MIC_WAKE_CANDIDATE_ENABLED
+    if (!voice_active_.load()) {
+        // Idle (wake-word) path: maintain only the wake candidate. The
+        // locked target and its phrase ring stay untouched, so ambient
+        // sound cannot move the horn; PromoteWakeCandidate() publishes
+        // this candidate if WakeNet fires while it is still fresh.
+        UpdateWakeCandidate(median_angle);
         return;
     }
+#endif
 
-    // Push this block's median and decide on the last kLockMedianBlocks of them.
-    //
-    // Why a median of blocks and not "two blocks agree": the 2026-12-09 log
-    // shows a stationary talker producing block medians of -12.4, -14.6, -37.3,
-    // -18.6 in 1.5 s - the correlator hops between the lag-0 lobe and the true
-    // one, which is a measurement property of a 100 mm bar, not a bug. With the
-    // old ">= kLockJumpDeg moves immediately" shortcut that single -37 block
-    // swung the horn twice. A median over three blocks outvotes one bad block
-    // by construction, and it still turns on the second block of a real move
-    // (two new blocks out of three win the median).
-    block_median_[block_index_] = median_angle;
-    block_index_ = (block_index_ + 1) % kLockMedianBlocks;
-    if (block_count_ < kLockMedianBlocks) {
-        ++block_count_;
+    RecordLockBlock(median_angle);
+}
+
+float DualMicDoaProcessor::PhraseBlockMedian() const {
+    // Valid entries are the first phrase_block_count_ slots until the ring
+    // wraps, after which all slots hold real blocks. Median over the valid
+    // entries only: the previous lock ring read its still-empty slots as
+    // 0.0 deg, which biased early evidence toward bearing 0 (visible in the
+    // 2026-12-16 log as a spurious correction right after wake reseeding).
+    const int n = phrase_block_count_;
+    float sorted[kPhraseBlockRing];
+    const int valid = std::min(n, kPhraseBlockRing);
+    memcpy(sorted, phrase_block_median_, valid * sizeof(float));
+    std::sort(sorted, sorted + valid);
+    return sorted[valid / 2];
+}
+
+void DualMicDoaProcessor::RecordLockBlock(float block_median) {
+    phrase_block_median_[phrase_block_index_] = block_median;
+    phrase_block_index_ = (phrase_block_index_ + 1) % kPhraseBlockRing;
+    if (phrase_block_count_ < kPhraseBlockRing) {
+        ++phrase_block_count_;
     }
-    if (block_count_ < 2) {
+    last_phrase_block_tick_ = xTaskGetTickCount();
+
+    if (!lock_initialized_.load() && phrase_block_count_ >= 3) {
+        // Boot / button start with no wake promotion: lock onto the first
+        // phrase quickly (three blocks ~360 ms), as the old first-block
+        // shortcut did, instead of waiting for the phrase to close. The
+        // closing median still corroborates from the next phrase on.
+        locked_angle_.store(PhraseBlockMedian());
+        lock_initialized_.store(true);
+    }
+}
+
+void DualMicDoaProcessor::FinalizeLockPhrase() {
+    if (phrase_block_count_ == 0) {
+        return;
+    }
+    const float phrase = PhraseBlockMedian();
+    phrase_median_[phrase_median_index_] = phrase;
+    phrase_median_index_ = (phrase_median_index_ + 1) % kPhraseMedianRing;
+    if (phrase_median_count_ < kPhraseMedianRing) {
+        ++phrase_median_count_;
+    }
+    phrase_block_count_ = 0;
+    phrase_block_index_ = 0;
+
+    if (!lock_initialized_.load()) {
+        // A lone short first phrase (the quick-lock above needs 3 blocks):
+        // pointing at it beats staying parked at bearing 0.
+        locked_angle_.store(phrase);
+        lock_initialized_.store(true);
         return;
     }
 
     float evidence = 0.0f;
-    if (block_count_ == 2) {
-        // Two blocks: the median of two is their mean, but only worth using if
-        // they agree - otherwise one of them is the bad one and there is no
-        // third block yet to outvote it.
-        if (fabsf(block_median_[0] - block_median_[1]) >= kLockAgreeDeg) {
+    if (phrase_median_count_ == 1) {
+        // Only one corroborating median exists (the wake seed, or the first
+        // phrase after boot): it IS the current target by construction, so
+        // this cannot move the horn -- it just confirms the seat.
+        evidence = phrase_median_[0];
+    } else if (phrase_median_count_ == 2) {
+        // Two phrases: their mean is the evidence only if they agree.
+        // Disagreement means one of them is the biased outlier (or a real
+        // move just started); holding is correct either way until the
+        // third phrase decides.
+        if (fabsf(phrase_median_[0] - phrase_median_[1]) > kPhraseAgreeDeg) {
             return;
         }
-        evidence = 0.5f * (block_median_[0] + block_median_[1]);
+        evidence = 0.5f * (phrase_median_[0] + phrase_median_[1]);
     } else {
-        float sorted[kLockMedianBlocks];
-        memcpy(sorted, block_median_, sizeof(sorted));
-        std::sort(sorted, sorted + kLockMedianBlocks);
-        evidence = sorted[kLockMedianBlocks / 2];
+        float sorted[kPhraseMedianRing];
+        memcpy(sorted, phrase_median_, sizeof(sorted));
+        std::sort(sorted, sorted + kPhraseMedianRing);
+        evidence = sorted[kPhraseMedianRing / 2];
     }
 
     const float current = locked_angle_.load();
@@ -532,6 +676,60 @@ void DualMicDoaProcessor::UpdateTargetLock(float median_angle) {
     // 3.7-6.7 deg behind, which the deadband then froze in place.
     locked_angle_.store(evidence);
 }
+
+#if DUAL_MIC_WAKE_CANDIDATE_ENABLED
+void DualMicDoaProcessor::UpdateWakeCandidate(float block_median) {
+    wake_block_median_[wake_block_index_] = block_median;
+    wake_block_index_ = (wake_block_index_ + 1) % kWakeCandidateBlocks;
+    if (wake_block_count_ < kWakeCandidateBlocks) {
+        ++wake_block_count_;
+    }
+    if (wake_block_count_ < kWakeCandidateBlocks) {
+        // One or two blocks are not a bearing yet: a single block can still
+        // be the wrong correlation lobe (see UpdateTargetLock). The wake
+        // phrase is long enough to fill the ring; if it is not, promotion
+        // simply does not happen and the normal VAD lock takes over.
+        return;
+    }
+    float sorted[kWakeCandidateBlocks];
+    memcpy(sorted, wake_block_median_, sizeof(sorted));
+    std::sort(sorted, sorted + kWakeCandidateBlocks);
+    wake_candidate_angle_.store(sorted[kWakeCandidateBlocks / 2]);
+    wake_candidate_time_us_.store(esp_timer_get_time());
+    wake_candidate_valid_.store(true);
+}
+
+bool DualMicDoaProcessor::PromoteWakeCandidate() {
+    const float held = locked_angle_.load();
+    if (!wake_candidate_valid_.load()) {
+        ESP_LOGI(TAG, "Wake DOA: no candidate from the wake phrase, holding bearing=%.1f",
+                 held);
+        return false;
+    }
+    const int64_t age_us = esp_timer_get_time() - wake_candidate_time_us_.load();
+    if (age_us < 0 || age_us > kWakeCandidateMaxAgeUs) {
+        ESP_LOGI(TAG, "Wake DOA: candidate stale (age=%.0f ms), holding bearing=%.1f",
+                 age_us / 1000.0, held);
+        return false;
+    }
+    const float candidate = wake_candidate_angle_.load();
+    // Publish synchronously: the DOA task may be parked on its queue during
+    // the connecting state (no frames are read then), while the pan task
+    // polls locked_angle_ every 100 ms and should turn immediately.
+    locked_angle_.store(candidate);
+    lock_initialized_.store(true);
+    // The phrase ring is seeded from this seat on the next DOA task
+    // iteration (see wake_promote_pending_ consumption in Task()).
+    wake_promote_pending_.store(true);
+    ESP_LOGI(TAG, "Wake DOA: bearing=%.1f (candidate age %.0f ms), servo target updated",
+             candidate, age_us / 1000.0);
+    return true;
+}
+#else
+bool DualMicDoaProcessor::PromoteWakeCandidate() {
+    return false;
+}
+#endif
 
 DualMicAudioCodec::DualMicAudioCodec(int input_sample_rate, int output_sample_rate,
                                      gpio_num_t spk_bclk, gpio_num_t spk_ws,
@@ -973,6 +1171,11 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
     // its own speaker, and let the latch decay so a fresh utterance is accepted
     // again once the playback stops. The hold covers the TX DMA (6 x 240 frames
     // = 60 ms at 24 kHz) plus the room decay; see kPlaybackSuppressMs.
+    // The servo latch is the same shape: frames recorded while the pan motor
+    // sweeps are dropped so the correlator cannot lock onto the horn itself.
+    if (doa_servo_suppress_frames_ > 0) {
+        doa_servo_suppress_frames_ = std::max(0, doa_servo_suppress_frames_ - frames);
+    }
     if (doa_playback_frames_ > 0) {
         doa_playback_frames_ -= frames;
         if (doa_playback_frames_ <= 0) {
@@ -980,7 +1183,7 @@ int DualMicAudioCodec::Read(int16_t* dest, int samples) {
             // next transition into playback must invalidate the window anew.
             doa_suppressing_.store(false);
         }
-    } else {
+    } else if (doa_servo_suppress_frames_ <= 0) {
         doa_.Feed(doa_buffer_, frames * 2);
     }
     return frames;
@@ -1048,4 +1251,18 @@ void DualMicAudioCodec::EnableOutput(bool enable) {
 
 void DualMicAudioCodec::SetVoiceActivity(bool active) {
     doa_.SetVoiceActive(active);
+}
+
+void DualMicAudioCodec::SuppressDoaAfterServoMove() {
+    doa_servo_suppress_frames_ = input_sample_rate_ * kServoSuppressMs / 1000;
+    doa_.DiscardQueuedMeasurements();
+}
+
+void DualMicAudioCodec::OnWakeWordDetected(const std::string& wake_word) {
+    if (doa_.PromoteWakeCandidate()) {
+        ESP_LOGI(TAG, "Wake word '%s': pan servo turns to the caller", wake_word.c_str());
+    } else {
+        ESP_LOGI(TAG, "Wake word '%s': no fresh DOA candidate, servo holds bearing=%.1f",
+                 wake_word.c_str(), GetLockedAngle());
+    }
 }

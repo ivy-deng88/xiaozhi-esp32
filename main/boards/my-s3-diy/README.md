@@ -79,9 +79,12 @@ SKIP_BUILD=1 ./main/boards/my-s3-diy/flash.sh /dev/ttyACM0
 - DOA 方位角已接入**舵机**（1:1 跟随，`SERVO_ENABLED=1`），但**故意不接入眼睛**：
   面对面场景要求视线保持正视，瞳孔跟着方位角瞟会像斜眼看人。
   `DualEyeDisplay::SetGazeAngle(float)` 仍作为保留接口存在，当前无人调用。
-- 舵机只在**你说话时**跟随（DOA 由 AFE 的 VAD 门控）。唤醒词那几句 VAD 不翻，
-  所以唤醒瞬间舵机指向开机位置 `SERVO_CENTER_DEG`；要改成唤醒即跟随需把 DOA
-  改为常驻计算，尚未启用。
+- 舵机在**你说话时**跟随（DOA 锁定由 AFE 的 VAD 驱动），且**唤醒瞬间就转**
+  （`DUAL_MIC_WAKE_CANDIDATE_ENABLED=1`）：待机时 DOA 常驻计算但只攒一个
+  “候选角度”（最近 3 个证据块的中值，不动舵机）；喊「你好小智」被 WakeNet
+  命中时，若候选还新鲜（1.5 秒内），立即发布为锁定角度，舵机在问候语准备
+  期间就转向你。唤醒那句的 DOA 日志（`DOA angle=..`）和发布日志（`Wake DOA:`）
+  都能在 monitor 里看到；没有新鲜候选时保持原行为（停在上次目标）。
 - 双麦不分前后：方位角只覆盖你所在的半圈（±90°）。靠墙使用时不受影响。
 
 ## 快速排错

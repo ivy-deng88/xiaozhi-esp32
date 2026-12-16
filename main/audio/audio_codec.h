@@ -35,6 +35,13 @@ public:
     virtual void EnableOutput(bool enable);
     // Optional hook for codecs with on-device DSP: true while AFE VAD reports speech.
     virtual void SetVoiceActivity(bool active);
+    // Optional hook fired (AFE task) the moment a wake word matches. Codecs
+    // that keep a rolling estimate of the last speaker (e.g. a mic-array
+    // bearing) use it to publish that estimate: the wake phrase itself is
+    // evidence about who is addressing the device, and the estimate gathered
+    // during it is stale by the time VAD-driven tracking starts. Default is a
+    // no-op, like SetVoiceActivity above.
+    virtual void OnWakeWordDetected(const std::string& wake_word);
 
     virtual void OutputData(std::vector<int16_t>& data);
     virtual bool InputData(std::vector<int16_t>& data);

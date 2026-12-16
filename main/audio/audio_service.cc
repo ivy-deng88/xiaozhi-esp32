@@ -158,6 +158,13 @@ void AudioService::Initialize(AudioCodec* codec) {
     });
     audio_engine_->OnWakeWordDetected([this](const std::string& wake_word) {
         xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+        // Let the codec publish any speaker estimate it gathered during the
+        // wake phrase before the application callback moves the device into
+        // connecting/listening (and, on boards that follow the speaker,
+        // before playback suppression starts dropping DOA frames).
+        if (codec_ != nullptr) {
+            codec_->OnWakeWordDetected(wake_word);
+        }
         if (callbacks_.on_wake_word_detected) {
             callbacks_.on_wake_word_detected(wake_word);
         }

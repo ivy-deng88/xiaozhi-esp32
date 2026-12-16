@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <vector>
 
 // config.h enables this while chasing the intermittent left-channel burst; the
@@ -144,6 +145,27 @@ public:
      */
     void InvalidateForPlayback();
     float GetLockedAngle() const { return locked_angle_.load(); }
+    /**
+     * Promote the wake-phrase candidate to the locked bearing.
+     *
+     * Called from the AFE task via DualMicAudioCodec::OnWakeWordDetected the
+     * moment WakeNet fires. While VAD is inactive the correlator keeps
+     * running (DUAL_MIC_WAKE_CANDIDATE_ENABLED) but only maintains a
+     * candidate -- the median of the last three evidence blocks -- without
+     * moving the locked target, so ambient sound cannot turn the horn.
+     * WakeNet matching is itself the evidence that the recent speech-like
+     * signal is the person addressing the device, so a fresh candidate
+     * (see kWakeCandidateMaxAgeUs) is published immediately; the phrase ring
+     * is then seeded with it on the next DOA task iteration, so post-wake
+     * speech is judged against the wake seat, not the old one.
+     * Returns false (and the horn holds its last target) when there is no
+     * fresh candidate.
+     */
+    bool PromoteWakeCandidate();
+    // Drop queued measurements after the pan servo moves (its own motor
+    // noise is the loudest broadband source near the mics). Consumed via
+    // reset_window_ on the DOA task, like a playback invalidation.
+    void DiscardQueuedMeasurements();
 
 private:
     static constexpr int kFramesPerFeed = 160;   // 10 ms @ 16 kHz
@@ -170,19 +192,22 @@ private:
     // one bad block still has to be a bad 3-window median AND win 3 of 5.
     static constexpr int kAngleHistorySize = 3;
 
-    // Blocks that must agree before the servo target moves. Five blocks of
-    // kAngleHistorySize windows = 15 accepted windows = about 600 ms of speech,
-    // so one short phrase cannot move the horn on its own: three new blocks are
-    // needed to win a five-way median.
-    //
-    // The 2026-12-09 log is the reason. Within one phrase the delay is stable to
-    // +-0.3 sample (+-4 deg), but between phrases it moves by 1-3 samples
-    // (12-36 deg): the 100 mm bar's correlation main lobe is ~5.3 samples wide
-    // (set by the 3 kHz passband) inside a +-4.67 sample search window, so its
-    // flat top leaves the argmax free to land anywhere on it. Both readings pass
-    // conf and prom, so no per-frame quality gate can tell them apart; only time
-    // can.
-    static constexpr int kLockMedianBlocks = 5;
+    // Phrase-corroborated lock: evidence blocks (one per ~120 ms) are
+    // collected into the running phrase; a phrase ends after an 800 ms gap
+    // with no admitted block (or when a reset finds it stale) and contributes
+    // its median to a ring of the last three phrase medians, whose median
+    // decides the target. Blocks inside one phrase are NOT independent
+    // evidence -- they share the phrase's phoneme mix and mouth orientation,
+    // which is exactly what biases the correlation peak -- so the old
+    // five-block median could be won by a single biased phrase and the horn
+    // turned once per utterance (2026-12-16 log: fixed seat, phrase medians
+    // -15 / +15 / -55 deg in one conversation, four horn moves). A real seat
+    // change now lands on the second phrase instead of mid-first-phrase;
+    // the wake-word promotion bypasses this for the initial turn.
+    static constexpr int kPhraseMedianRing = 3;
+    // Running-phrase block ring: 24 blocks ~ 2.9 s of speech; longer phrases
+    // keep only the most recent blocks, which is the right weighting anyway.
+    static constexpr int kPhraseBlockRing = 24;
 
     // 32-bit on purpose: the left channel is scaled up by DUAL_MIC_LEFT_GAIN and
     // a 16-bit intermediate would clip hard on loud speech, destroying the
@@ -198,19 +223,29 @@ private:
     void Compute();
     /**
      * Feed one block's centre estimate (the median of the last
-     * kAngleHistorySize accepted windows) into the servo target.
+     * kAngleHistorySize accepted windows) toward the servo target.
      *
-     * Blocks are disjoint and arrive about every 120 ms of speech, so a phrase
-     * gets several independent looks instead of one at its onset - the onset
-     * block under-reads by 3-6 deg, which is what made a real 15 deg turn look
-     * like 9.5 deg and hide inside the deadband.
-     *
-     * The decision uses the median of the last kLockMedianBlocks block medians,
-     * so a single block that hopped to the wrong correlation lobe is outvoted
-     * instead of swinging the horn. A real move still lands about 400 ms into
-     * the first phrase, because two new blocks win the median of three.
+     * Blocks are disjoint and arrive about every 120 ms of speech. While
+     * VAD reports speech they are collected into the running phrase
+     * (RecordLockBlock); in idle they maintain the wake candidate instead.
+     * The target decision is taken when a phrase closes (FinalizeLockPhrase,
+     * from the DOA task loop on an 800 ms block gap, or from a reset that
+     * finds the phrase stale) on the median of the last three phrase
+     * medians -- one biased phrase cannot swing the horn because blocks
+     * inside a phrase share its phoneme/mouth-orientation bias.
      */
     void UpdateTargetLock(float median_angle);
+    // Feed one evidence block into the wake candidate (idle path only):
+    // median of the last three block medians, published atomically with its
+    // timestamp for PromoteWakeCandidate(). Runs on the DOA task.
+    void UpdateWakeCandidate(float block_median);
+    // Voice-active lock path: collect one evidence block into the running
+    // phrase (boot quick-lock aside, no target decision is taken per block).
+    void RecordLockBlock(float block_median);
+    // Close the running phrase: publish its median to the phrase ring and
+    // decide on the ring median. DOA task only.
+    void FinalizeLockPhrase();
+    float PhraseBlockMedian() const;
 
     QueueHandle_t queue_ = nullptr;
     TaskHandle_t task_ = nullptr;
@@ -236,17 +271,42 @@ private:
     float angle_history_[kAngleHistorySize] = {0};
     int angle_history_count_ = 0;
     int angle_history_index_ = 0;
-    bool lock_initialized_ = false;
+    // Atomic: PromoteWakeCandidate() (AFE task) sets it while the DOA task
+    // reads it in UpdateTargetLock().
+    std::atomic<bool> lock_initialized_{false};
     // True once the current block has been fed to UpdateTargetLock. Without it
     // the same block would be evaluated on every 40 ms window.
     bool utterance_evaluated_ = false;
-    // Ring of the last kLockMedianBlocks block medians. The decision uses their
-    // median, so one block that hopped to the wrong correlation lobe cannot
-    // swing the horn on its own.
-    float block_median_[kLockMedianBlocks] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    int block_index_ = 0;
-    int block_count_ = 0;
+    // Phrase-corroborated lock state (DOA-task owned). Blocks of the running
+    // phrase go into phrase_block_median_; when the phrase closes, its median
+    // enters phrase_median_ and the ring median decides the target, so one
+    // biased phrase cannot swing the horn on its own.
+    float phrase_block_median_[kPhraseBlockRing] = {};
+    int phrase_block_index_ = 0;
+    int phrase_block_count_ = 0;
+    TickType_t last_phrase_block_tick_ = 0;
+    float phrase_median_[kPhraseMedianRing] = {0.0f, 0.0f, 0.0f};
+    int phrase_median_index_ = 0;
+    int phrase_median_count_ = 0;
     std::atomic<float> locked_angle_{0.0f};
+
+    // Wake-phrase candidate (idle path). Ring of the last
+    // kWakeCandidateBlocks evidence-block medians, DOA-task owned; the
+    // published median + timestamp are atomic because PromoteWakeCandidate()
+    // reads them from the AFE task. Valid only once the ring is full (the
+    // median of the last three evidence blocks), and cleared together with
+    // the measurement state on a fresh utterance / playback invalidation.
+    static constexpr int kWakeCandidateBlocks = 3;
+    float wake_block_median_[kWakeCandidateBlocks] = {0.0f, 0.0f, 0.0f};
+    int wake_block_index_ = 0;
+    int wake_block_count_ = 0;
+    std::atomic<float> wake_candidate_angle_{0.0f};
+    std::atomic<int64_t> wake_candidate_time_us_{0};
+    std::atomic<bool> wake_candidate_valid_{false};
+    // Set by PromoteWakeCandidate(); consumed at the top of the DOA task
+    // loop, where the phrase ring is seeded with the promoted candidate so
+    // post-wake speech is judged against the wake seat.
+    std::atomic<bool> wake_promote_pending_{false};
     float median_angle_ = 0.0f;  // median of the recent accepted angles (this utterance)
 
     std::atomic<bool> voice_active_{false};
@@ -278,6 +338,20 @@ public:
      */
     bool IsPlaybackSuppressing() const { return doa_suppressing_.load(); }
 
+    // WakeNet fired: publish the bearing gathered during the wake phrase so
+    // the pan servo turns to the caller at wake time, not after the first
+    // post-wake sentence. See DualMicDoaProcessor::PromoteWakeCandidate().
+    void OnWakeWordDetected(const std::string& wake_word) override;
+
+    // The pan task calls this right after writing a new servo pulse: the
+    // motor sweeping centimetres from the mic pair is a loud broadband
+    // source, and windows formed during the sweep correlate onto it (the
+    // 2026-12-16 log shows endfire delay=-4.2 blocks with rms 450/900 right
+    // after a correction move, ending in a runaway bearing at the servo
+    // stop). Drops queued measurements and suppresses the feed briefly;
+    // like the playback latch, the counter drains in Read() in real time.
+    void SuppressDoaAfterServoMove();
+
 protected:
     int Write(const int16_t* data, int samples) override;
     int Read(int16_t* dest, int samples) override;
@@ -303,6 +377,9 @@ private:
     // Frames of DOA to discard after the last playback write. Written by
     // Write() (output task) and consumed by Read() (input task).
     int doa_playback_frames_ = 0;
+    // Same latch shape as doa_playback_frames_, armed by the pan task after
+    // a servo move (see SuppressDoaAfterServoMove()).
+    int doa_servo_suppress_frames_ = 0;
     // True while the latch above is held, so the entry into playback (the
     // transition, not each frame) triggers exactly one window invalidation.
     // Atomic: armed by Write() on the output task, cleared by Read() on the

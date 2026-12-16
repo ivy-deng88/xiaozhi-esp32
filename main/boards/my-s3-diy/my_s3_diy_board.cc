@@ -330,6 +330,13 @@ private:
                 if (isnan(last_manual) || fabsf(target - last_manual) > 0.0f) {
                     servo_->SetAngleRaw(target);
                     last_manual = target;
+#if DUAL_MIC_ENABLED
+                    // The motor sweeping next to the mics must not feed the
+                    // correlator (it would otherwise chase its own noise).
+                    if (dual_mic_codec_ != nullptr) {
+                        dual_mic_codec_->SuppressDoaAfterServoMove();
+                    }
+#endif
                 }
                 // Force one bearing write once control returns, so the horn does
                 // not wait for the bearing to change before moving back.
@@ -366,6 +373,10 @@ private:
                         if (isnan(last_bearing) || fabsf(bearing - last_bearing) > 0.0f) {
                             servo_->SetBearing(bearing);
                             last_bearing = bearing;
+                            // Keep the correlator deaf while the horn sweeps
+                            // to the new target, so motor noise cannot form
+                            // the next evidence blocks.
+                            dual_mic_codec_->SuppressDoaAfterServoMove();
                         }
                     }
                 }
