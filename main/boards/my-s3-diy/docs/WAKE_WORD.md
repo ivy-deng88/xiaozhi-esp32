@@ -10,12 +10,14 @@
 
 | 设备 | 板子 | 唤醒模型 | 唤醒词 | 触发讨论的说法 |
 |---|---|---|---|---|
-| 小明 | 旧板（FTDI，`/dev/ttyUSB0`） | `wn9_xiaomingtongxue_tts2` | 「小明同学」 | 喊「小明同学」唤醒它，再说"小丽，我们讨论一下…" |
-| 小丽 | 新板（沁恒 `1a86:55d3`，`/dev/ttyACM0`） | `wn9_nihaoxiaozhi_tts`（默认） | 「你好小智」 | 喊「你好小智」唤醒它，再说"小明，我们讨论一下…" |
+| 小红 | 旧板（FTDI，`/dev/ttyUSB0`） | Multinet `mn7_cn` 自定义 | 「你好小红」 | 喊「你好小红」唤醒它，再说"小黄，我们讨论一下…" |
+| 小黄 | 新板（沁恒 `1a86:55d3`，`/dev/ttyACM0`） | Multinet `mn7_cn` 自定义 | 「你好小黄」 | 喊「你好小黄」唤醒它，再说"小红，我们讨论一下…" |
 
-esp-sr 预置模型目录里没有"小丽"对应的词，所以新板保留默认「你好小智」，
-旧板改用名字正好对应的「小明同学」。唤醒哪台，就由哪台发起讨论；另一台
-因唤醒模型不匹配保持待机，只在服务端点名发言时才出声。
+esp-sr 预置 WakeNet 模型目录里没有"小黄/小红"对应的词，两台都改用
+Multinet 拼音自定义短语（`ni hao xiao huang` / `ni hao xiao hong`，
+显示文本「你好小黄」/「你好小红」），短语与昵称一致且互不冲突；
+不再使用 wn9「小明同学」。唤醒哪台，就由哪台发起讨论；另一台
+因唤醒短语不匹配保持待机，只在服务端点名发言时才出声。
 
 ## 构建与刷机
 
@@ -26,11 +28,12 @@ esp-sr 预置模型目录里没有"小丽"对应的词，所以新板保留默�
 # 查看全部可选模型（名称与中文短语）
 python3 scripts/build.py --list-wake-words
 
-# 小明：完整构建「小明同学」版本并刷机（先退出该板 monitor）
-WAKE_WORD=wn9_xiaomingtongxue_tts2 bash main/boards/my-s3-diy/flash.sh /dev/ttyUSB0
+# 小红：完整构建 Multinet 自定义「你好小红」并刷机（先退出该板 monitor）
+WAKE_WORD=custom CUSTOM_WAKE_WORD="ni hao xiao hong" CUSTOM_WAKE_WORD_DISPLAY="你好小红" bash main/boards/my-s3-diy/flash.sh /dev/ttyUSB0
 
-# 小丽：默认唤醒词完整构建并刷机
-bash main/boards/my-s3-diy/flash.sh /dev/ttyACM0
+# 小黄：完整构建 Multinet 自定义「你好小黄」并刷机
+# （可选覆盖 CUSTOM_WAKE_WORD / CUSTOM_WAKE_WORD_DISPLAY / CUSTOM_WAKE_WORD_THRESHOLD）
+WAKE_WORD=custom bash main/boards/my-s3-diy/flash.sh /dev/ttyACM0
 ```
 
 注意事项：
@@ -48,20 +51,20 @@ bash main/boards/my-s3-diy/flash.sh /dev/ttyACM0
 
 刷完的验证清单：
 
-1. 喊「小明同学」→ 只有小明唤醒；喊「你好小智」→ 只有小丽唤醒。
+1. 喊「你好小红」→ 只有小红唤醒；喊「你好小黄」→ 只有小黄唤醒。
 2. 被唤醒的设备进入聆听后说讨论触发句（两个昵称 + 触发词 + 主题），
    讨论应正常启动、两台交替发言（见服务端 `docs/v_0_0_1/discussion.md`）。
 3. 欢迎语回复：固件唤醒后会把实际短语作为 listen detect 发给服务端，服务端
    仅当短语在配置 `wakeup_words` 列表内（且 `enable_greeting` 开启）时才播欢迎语。
    服务端 `config/config.yaml` 的 `wakeup_words` 需包含每台设备实际使用的短语
-   （当前含"小智/小知/你好小智/小明同学"），改后重启主服务生效；不在列表内时
+   （当前含"小智/小知/你好小智/你好小红/你好小黄"），改后重启主服务生效；不在列表内时
    设备仍会正常进入聆听，只是没有欢迎语回复。欢迎语文本本身来自服务端全局的
    `greeting_list` 配置（随机抽一条），如需改文案编辑该列表后重启。
    欢迎语支持按设备定制：条目可写 `{name}` 占位符，
    服务端 `HandleWelcome` 会用设备昵称（manager 设备配置下发的
    `device_nickname`，即控制台里设备的昵称）替换，取不到昵称时回退"小智"；
-   当前 `config.yaml` 的三条欢迎语均为 `{name}` 模板，故小明/小丽会分别
-   自报"我是小明""我是小丽"。该能力需主服务与 manager 同时更新到包含
+   当前 `config.yaml` 的三条欢迎语均为 `{name}` 模板，故小红/小黄会分别
+   自报"我是小红""我是小黄"。该能力需主服务与 manager 同时更新到包含
    此逻辑的版本并重启。
 
 ## WakeNet9 预置模型全表（esp-sr 当前版本，共 64 个）
@@ -157,12 +160,20 @@ WakeNet 预置模型是"一词一模型"的专用检测器，词必须与训练�
 
 注意：
 
-- `scripts/build.py --wake-word` 目前只接受 `wn9*` 模型名和
-  `nihaoxiaozhi`/`hiesp`/`disabled`，**没有 custom 通道**；直接在变体
-  `sdkconfig_append` 里写 `USE_CUSTOM_WAKE_WORD=y` 会与构建脚本自动注入的
-  `WAKE_WORD_TYPE` 选项冲突。用 Multinet 前需先给构建脚本加 custom 支持并验证。
+- `scripts/build.py` 已支持 custom 通道：`--custom-wake-word "<拼音短语>"` +
+  `--custom-wake-word-display "<显示文本>"`（可选 `--custom-wake-word-threshold`），
+  与 `--wake-word` 互斥；它会选 `CONFIG_USE_CUSTOM_WAKE_WORD=y` +
+  `CONFIG_SR_MN_CN_MULTINET7_QUANT=y`，资源打包脚本据此把 `mn7_cn` 和
+  `multinet_model` 命令写进 `index.json`。本板 `flash.sh` 用
+  `WAKE_WORD=custom` 触发（短语/显示/阈值可用同名环境变量覆盖）。
+  不要在变体 `sdkconfig_append` 里手写 `USE_CUSTOM_WAKE_WORD`，会与构建脚本
+  注入的唤醒选项冲突。
 - Multinet 是小型命令词识别模型，抗噪和误触发表现不如专用 WakeNet：
   同室另一台说话时，其语音中的音节可能引起误唤醒，阈值必须按现场环境实测调。
+- PSRAM 紧张时 `mn7_cn` 建模会因分配失败崩溃重启（`Item psram alloc failed`
+  → `dl_layer_liglu_init` StoreProhibited）：双目显示的眨眼缓存默认预留仅
+  1MB，custom 构建时 `dual_eye_display.cc` 自动把预留提高到 3MB、缓存降到
+  紧凑档（9 级），眨眼动画略粗但不再抢占模型内存。
 - 讨论中对端发言期间固件会关闭语音处理和上行、只保留本地唤醒检测，
   被唤醒可接管对话（见 `application.cc` 的 peer 处理路径），所以 Multinet
   误触发主要影响待机状态下听到对方 TTS 的场景。
@@ -192,7 +203,7 @@ WakeNet 模型包，再按 esp-sr 模型方式打包进固件的 srmodels。
 双机讨论期间任意一台参与设备被用户接管都会结束整场讨论，三条路径
 （服务端实现见服务端仓库 `discussion_manager.go` / `session.go`）：
 
-1. **唤醒没在说话的那台参与设备**（小明用「小明同学」、小丽用「你好小智」）：
+1. **唤醒没在说话的那台参与设备**（小红用「你好小红」、小黄用「你好小黄」）：
    对端发言期间听众设备只保留本地唤醒检测，唤醒 detect 到达服务端即停
    讨论；不需要再隔着 TTS 把「停止讨论」喊进 ASR。注意：正在发言的那台在
    实时模式下唤醒检测是关着的，对它喊唤醒词不会触发（2026-12-15 实测）。

@@ -376,6 +376,59 @@ def _wake_word_sdkconfig_options(
     options.extend((f"{implementation}=y", f"{model_symbol}=y"))
     return normalized, options, [implementation, model_symbol]
 
+
+def _custom_wake_word_sdkconfig_options(
+    phrase: str,
+    display: str,
+    threshold: int,
+    target: str,
+) -> tuple[str, list[str], list[str]]:
+    """Map a Multinet custom wake phrase to sdkconfig options.
+
+    The phrase is a space-separated toneless pinyin string consumed by
+    the ESP-SR MultiNet command model (for example "ni hao xiao huang");
+    assets packaging (build_default_assets.py) turns it into the
+    multinet_model wake command. Unlike WakeNet models this needs no
+    pretrained per-phrase detector, at the cost of robustness.
+    """
+    phrase = " ".join(phrase.strip().casefold().split())
+    display = display.strip()
+    if target not in _AFE_WAKE_WORD_TARGETS:
+        raise ValueError(
+            f"Custom wake word requires an AFE target {sorted(_AFE_WAKE_WORD_TARGETS)}, "
+            f"got {target!r}"
+        )
+    if not re.fullmatch(r"[a-z0-9]+( [a-z0-9]+)*", phrase):
+        raise ValueError(
+            f"Invalid custom wake word phrase {phrase!r}. Use space-separated "
+            "toneless pinyin syllables, for example 'ni hao xiao huang'."
+        )
+    if not display:
+        raise ValueError("Custom wake word display text must not be empty.")
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or not 1 <= threshold <= 99:
+        raise ValueError(
+            f"Invalid custom wake word threshold {threshold!r}. Use an integer percent in 1-99."
+        )
+    options = [
+        "CONFIG_WAKE_WORD_DISABLED=n",
+        "CONFIG_USE_ESP_WAKE_WORD=n",
+        "CONFIG_USE_AFE_WAKE_WORD=n",
+        "CONFIG_USE_CUSTOM_WAKE_WORD=y",
+        f'CONFIG_CUSTOM_WAKE_WORD="{phrase}"',
+        f'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="{display}"',
+        f"CONFIG_CUSTOM_WAKE_WORD_THRESHOLD={threshold}",
+        "CONFIG_SR_MN_CN_MULTINET7_QUANT=y",
+    ]
+    symbols = [
+        "CONFIG_USE_CUSTOM_WAKE_WORD",
+        "CONFIG_CUSTOM_WAKE_WORD",
+        "CONFIG_CUSTOM_WAKE_WORD_DISPLAY",
+        "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD",
+        "CONFIG_SR_MN_CN_MULTINET7_QUANT",
+    ]
+    return f"custom:{phrase}", options, symbols
+
+
 ################################################################################
 # board / variant related functions
 ################################################################################
@@ -1498,10 +1551,14 @@ def _validate_configured_symbols(symbols: list[str], option_name: str) -> None:
             f"Cannot validate {option_name}: sdkconfig was not generated"
         )
     configured = sdkconfig.read_text(encoding="utf-8")
+    # Bool symbols are written as SYMBOL=y; string/int symbols (for example a
+    # custom wake-word phrase or threshold) are written as SYMBOL="..." / SYMBOL=20.
     missing = [
         symbol
         for symbol in symbols
-        if not re.search(rf"^{re.escape(symbol)}=y$", configured, re.MULTILINE)
+        if not re.search(
+            rf"^{re.escape(symbol)}=(?:y|\".+\"|-?[0-9]+)$", configured, re.MULTILINE
+        )
     ]
     if missing:
         raise ValueError(
@@ -1551,6 +1608,9 @@ def build_board(
     create_zip: bool = False,
     language: Optional[str] = None,
     wake_word: Optional[str] = None,
+    custom_wake_word: Optional[str] = None,
+    custom_wake_word_display: Optional[str] = None,
+    custom_wake_word_threshold: int = 20,
     build_options: Optional[dict[str, object]] = None,
     idf_version: tuple[int, int, int] = (6, 0, 0),
 ) -> None:
@@ -1563,6 +1623,10 @@ def build_board(
         create_zip: package merged-binary.bin under releases/ when true
         language: optional locale such as zh-CN; defaults to en-US when omitted
         wake_word: optional model/alias; otherwise selected from language and board support
+        custom_wake_word: optional Multinet pinyin phrase (requires display); mutually
+            exclusive with wake_word
+        custom_wake_word_display: text sent to the server when the custom phrase fires
+        custom_wake_word_threshold: detection threshold percent (1-99, default 20)
         build_options: optional semantic, board-validated option values
     """
     cfg_path = _BOARDS_DIR / Path(board_type) / config_filename
@@ -1645,25 +1709,47 @@ def build_board(
             ([option.split("=", 1)[0]], "--language")
         )
         wake_word_supported = _board_supports_wake_word(target, sdkconfig_append)
-        requested_wake_word = wake_word
-        if requested_wake_word is None:
-            requested_wake_word = "disabled"
-            if wake_word_supported:
-                requested_wake_word = (
-                    "nihaoxiaozhi" if selected_language in {"zh-CN", "zh-TW"} else "hiesp"
+        wake_word_option_label = "--wake-word"
+        if custom_wake_word is not None:
+            if wake_word is not None:
+                raise ValueError(
+                    "--custom-wake-word cannot be combined with --wake-word"
                 )
-        (
-            selected_wake_word,
-            wake_word_options,
-            wake_word_symbols,
-        ) = _wake_word_sdkconfig_options(requested_wake_word, target)
+            if not custom_wake_word_display:
+                raise ValueError(
+                    "--custom-wake-word-display is required with --custom-wake-word"
+                )
+            (
+                selected_wake_word,
+                wake_word_options,
+                wake_word_symbols,
+            ) = _custom_wake_word_sdkconfig_options(
+                custom_wake_word,
+                custom_wake_word_display,
+                custom_wake_word_threshold,
+                target,
+            )
+            wake_word_option_label = "--custom-wake-word"
+        else:
+            requested_wake_word = wake_word
+            if requested_wake_word is None:
+                requested_wake_word = "disabled"
+                if wake_word_supported:
+                    requested_wake_word = (
+                        "nihaoxiaozhi" if selected_language in {"zh-CN", "zh-TW"} else "hiesp"
+                    )
+            (
+                selected_wake_word,
+                wake_word_options,
+                wake_word_symbols,
+            ) = _wake_word_sdkconfig_options(requested_wake_word, target)
         if selected_wake_word != "disabled" and not wake_word_supported:
             raise ValueError(
                 f"Wake-word detection is disabled or unsupported for {final_name!r}; "
                 "check the board opt-out and target PSRAM requirements."
             )
         user_options.extend(wake_word_options)
-        validation_symbols.append((wake_word_symbols, "--wake-word"))
+        validation_symbols.append((wake_word_symbols, wake_word_option_label))
 
         # A build entry may carry semantic defaults to preserve an existing
         # board-specific behavior after it moves out of hardcoded C++.
@@ -1819,6 +1905,30 @@ def main(argv: Optional[list[str]] = None) -> None:
         ),
     )
     parser.add_argument(
+        "--custom-wake-word",
+        metavar="PINYIN",
+        help=(
+            "Custom Multinet wake phrase as space-separated toneless pinyin "
+            "(for example 'ni hao xiao huang'). Requires "
+            "--custom-wake-word-display; cannot be combined with --wake-word"
+        ),
+    )
+    parser.add_argument(
+        "--custom-wake-word-display",
+        metavar="TEXT",
+        help=(
+            "Display text sent to the server when the custom wake word fires "
+            "(for example '你好小黄')"
+        ),
+    )
+    parser.add_argument(
+        "--custom-wake-word-threshold",
+        metavar="PERCENT",
+        type=int,
+        default=20,
+        help="Custom wake word threshold percent, 1-99 (default 20; smaller is more sensitive)",
+    )
+    parser.add_argument(
         "--build-options-json",
         metavar="JSON",
         help=(
@@ -1852,6 +1962,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             or args.name
             or args.language
             or args.wake_word
+            or args.custom_wake_word
             or args.build_options_json
             or args.zip
             or args.json
@@ -1871,6 +1982,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             or args.name
             or args.language
             or args.wake_word
+            or args.custom_wake_word
             or args.build_options_json
             or args.zip
         ):
@@ -1892,6 +2004,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             or args.name
             or args.language
             or args.wake_word
+            or args.custom_wake_word
             or args.build_options_json
             or args.zip
         ):
@@ -1920,6 +2033,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             or args.name
             or args.language
             or args.wake_word
+            or args.custom_wake_word
             or args.build_options_json
         ):
             parser.error(
@@ -1947,6 +2061,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         parser.error("--name cannot be combined with board 'all'")
     if board_type_input == "all" and args.build_options_json:
         parser.error("--build-options-json cannot be combined with board 'all'")
+    if board_type_input == "all" and args.custom_wake_word:
+        parser.error("--custom-wake-word cannot be combined with board 'all'")
 
     parsed_build_options: Optional[dict[str, object]] = None
     if args.build_options_json is not None:
@@ -1999,6 +2115,9 @@ def main(argv: Optional[list[str]] = None) -> None:
             create_zip=args.zip,
             language=args.language,
             wake_word=args.wake_word,
+            custom_wake_word=args.custom_wake_word,
+            custom_wake_word_display=args.custom_wake_word_display,
+            custom_wake_word_threshold=args.custom_wake_word_threshold,
             build_options=parsed_build_options,
             idf_version=idf_version,
         )

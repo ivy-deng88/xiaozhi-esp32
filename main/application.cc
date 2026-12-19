@@ -281,6 +281,14 @@ void Application::Run() {
             if (audio_service_.IsPlaybackIdle()) {
                 notify_player_.OnPlaybackDrained();
             }
+            // 有音频在播时延迟的回 idle：tts stop 被吞时（播完无 stop）在这里兜底，
+            // 避免一直卡在 Speaking。正常路径由 tts stop 处理（idle_after_tts_stop_）收尾。
+            if (idle_after_tts_stop_ && GetDeviceState() == kDeviceStateSpeaking && !peer_speaking_ &&
+                audio_service_.IsPlaybackIdle()) {
+                idle_after_tts_stop_ = false;
+                ESP_LOGI(TAG, "playback drained after deferred listen stop, going idle");
+                SetDeviceState(kDeviceStateIdle);
+            }
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
             if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
@@ -1434,6 +1442,15 @@ void Application::HandleStopListeningEvent() {
         }
         SetDeviceState(kDeviceStateIdle);
     } else if (state == kDeviceStateSpeaking && !peer_speaking_) {
+        // 有音频正在播时（典型：讨论停止通知刚开始播，紧跟的 listen/stop
+        // 到达）不要立刻进 idle 截断尾音：先记下播完回 idle，由 tts stop
+        // 的正常路径收尾。无音频的卡死轮次仍立即进 idle（见下）。
+        if (audio_service_.GetPlaybackCount() != speaking_playback_mark_ ||
+            audio_service_.GetDecodeQueueSize() > 0) {
+            idle_after_tts_stop_ = true;
+            ESP_LOGI(TAG, "listen stop while Speaking with audio playing, deferring idle until tts stop");
+            return;
+        }
         // The preceding tts stop can be swallowed by the premature-stop
         // guard when a turn was canceled before producing any audio (server
         // discussion stop during LLM generation): we are stuck in Speaking
@@ -1543,6 +1560,10 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     }
     // Set the chat state to wake word detected
     protocol_->SendWakeWordDetected(wake_word);
+    // 唤醒成功进入聆听时播一个短提示音，否则用户喊完唤醒词后要等到回复
+    // 才知道有没有收到（讨论中途唤醒停讨论时尤其明显）。与 #else 分支对齐，
+    // 声音由 StartListeningAudio 在 EnableVoiceProcessing 后播放。
+    play_popup_on_listening_ = true;
     SetListeningMode(GetDefaultListeningMode());
 #else
     // Set flag to play popup sound after state changes to listening

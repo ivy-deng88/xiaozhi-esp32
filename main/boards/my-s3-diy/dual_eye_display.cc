@@ -3,6 +3,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <sdkconfig.h>
 
 #include <cstdio>
 #include <cstring>
@@ -409,7 +410,15 @@ void DualEyeDisplay::PrepareBlinkCache() {
     if (blink_cache_ == nullptr) {
         const size_t level_bytes = (size_t)width_ * height_ * sizeof(uint16_t) * 2;
         const size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+#ifdef CONFIG_USE_CUSTOM_WAKE_WORD
+        // Multinet7 wake-word model creation needs ~3MB of PSRAM. With the
+        // default 1MB reserve the fine blink cache (3.9MB) wins the race and
+        // model creation fails on psram alloc. Keep 3MB free here so the
+        // cache falls back to compact levels (9) on custom-wake builds.
+        constexpr size_t kPsramReserve = 3 * 1024 * 1024;
+#else
         constexpr size_t kPsramReserve = 1024 * 1024;
+#endif
         if (free_psram >= level_bytes * kBlinkFineLevels + kPsramReserve) {
             blink_cache_levels_ = kBlinkFineLevels;
         } else if (free_psram >= level_bytes * kBlinkCompactLevels + kPsramReserve) {

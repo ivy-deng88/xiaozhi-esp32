@@ -1080,6 +1080,50 @@ class BuildOptionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid wake word"):
             build._wake_word_sdkconfig_options("jarvis", "esp32s3")
 
+    def test_custom_wake_word_selects_multinet_options(self):
+        model, options, symbols = build._custom_wake_word_sdkconfig_options(
+            "Ni Hao Xiao Huang",
+            "你好小黄",
+            20,
+            "esp32s3",
+        )
+        self.assertEqual(model, "custom:ni hao xiao huang")
+        self.assertIn("CONFIG_USE_CUSTOM_WAKE_WORD=y", options)
+        self.assertIn("CONFIG_USE_AFE_WAKE_WORD=n", options)
+        self.assertIn('CONFIG_CUSTOM_WAKE_WORD="ni hao xiao huang"', options)
+        self.assertIn('CONFIG_CUSTOM_WAKE_WORD_DISPLAY="你好小黄"', options)
+        self.assertIn("CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=20", options)
+        self.assertIn("CONFIG_SR_MN_CN_MULTINET7_QUANT=y", options)
+        self.assertFalse(any(option.startswith("CONFIG_SR_WN_") for option in options))
+        self.assertEqual(
+            symbols,
+            [
+                "CONFIG_USE_CUSTOM_WAKE_WORD",
+                "CONFIG_CUSTOM_WAKE_WORD",
+                "CONFIG_CUSTOM_WAKE_WORD_DISPLAY",
+                "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD",
+                "CONFIG_SR_MN_CN_MULTINET7_QUANT",
+            ],
+        )
+
+    def test_custom_wake_word_rejects_invalid_input(self):
+        with self.assertRaisesRegex(ValueError, "AFE target"):
+            build._custom_wake_word_sdkconfig_options(
+                "ni hao xiao huang", "你好小黄", 20, "esp32c6"
+            )
+        with self.assertRaisesRegex(ValueError, "Invalid custom wake word phrase"):
+            build._custom_wake_word_sdkconfig_options(
+                "ni-hao xiao4", "你好小黄", 20, "esp32s3"
+            )
+        with self.assertRaisesRegex(ValueError, "display text"):
+            build._custom_wake_word_sdkconfig_options(
+                "ni hao xiao huang", " ", 20, "esp32s3"
+            )
+        with self.assertRaisesRegex(ValueError, "threshold"):
+            build._custom_wake_word_sdkconfig_options(
+                "ni hao xiao huang", "你好小黄", 0, "esp32s3"
+            )
+
     def test_board_wake_word_support_obeys_psram_dependency(self):
         self.assertTrue(build._board_supports_wake_word("esp32c3", []))
         self.assertFalse(build._board_supports_wake_word("esp32", []))
@@ -1120,12 +1164,21 @@ class BuildOptionTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temp_dir:
                 os.chdir(temp_dir)
                 Path("sdkconfig").write_text(
-                    "CONFIG_LANGUAGE_EN_US=y\n",
+                    "CONFIG_LANGUAGE_EN_US=y\n"
+                    'CONFIG_CUSTOM_WAKE_WORD="ni hao xiao huang"\n'
+                    "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=20\n",
                     encoding="utf-8",
                 )
                 build._validate_configured_symbols(
                     ["CONFIG_LANGUAGE_EN_US"],
                     "--language",
+                )
+                build._validate_configured_symbols(
+                    [
+                        "CONFIG_CUSTOM_WAKE_WORD",
+                        "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD",
+                    ],
+                    "--custom-wake-word",
                 )
                 with self.assertRaisesRegex(ValueError, "Kconfig rejected"):
                     build._validate_configured_symbols(
@@ -1848,6 +1901,9 @@ class CliTests(unittest.TestCase):
             create_zip=False,
             language=None,
             wake_word=None,
+            custom_wake_word=None,
+            custom_wake_word_display=None,
+            custom_wake_word_threshold=20,
             build_options=None,
             idf_version=(6, 0, 2),
         )

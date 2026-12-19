@@ -77,7 +77,14 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     # physical board when two boards share a room, so only the intended
     # device wakes up. List models with: python3 scripts/build.py --list-wake-words
     WAKE_WORD_ARGS=()
-    if [[ -n "${WAKE_WORD:-}" ]]; then
+    if [[ "${WAKE_WORD:-}" == "custom" ]]; then
+        WAKE_WORD_ARGS=(
+            --custom-wake-word "${CUSTOM_WAKE_WORD:-ni hao xiao huang}"
+            --custom-wake-word-display "${CUSTOM_WAKE_WORD_DISPLAY:-你好小黄}"
+            --custom-wake-word-threshold "${CUSTOM_WAKE_WORD_THRESHOLD:-20}"
+        )
+        echo "==> Custom Multinet wake word: ${CUSTOM_WAKE_WORD:-ni hao xiao huang} (${CUSTOM_WAKE_WORD_DISPLAY:-你好小黄})"
+    elif [[ -n "${WAKE_WORD:-}" ]]; then
         WAKE_WORD_ARGS=(--wake-word "$WAKE_WORD")
         echo "==> Wake word model: $WAKE_WORD"
     fi
